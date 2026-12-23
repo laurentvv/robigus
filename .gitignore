@@ -1,0 +1,8 @@
+target*/
+*.spv
+.cargo-home/
+
+__pycache__/
+
+# Private to this PC: notes, launchers, model lists
+/local/

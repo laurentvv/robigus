@@ -1,0 +1,29 @@
+[package]
+name = "robigus-engine"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = ["vulkan", "hip"]
+vulkan = ["dep:robigus-vk"]
+hip = ["dep:robigus-hip"]
+
+[dependencies]
+robigus-gguf.workspace = true
+robigus-tok = { path = "../robigus-tok" }
+robigus-kv = { path = "../robigus-kv" }
+robigus-cpu = { path = "../robigus-cpu" }
+robigus-sysfs.workspace = true
+robigus-vk = { path = "../robigus-vk", optional = true }
+robigus-hip = { path = "../robigus-hip", optional = true }
+half.workspace = true
+rayon.workspace = true
+libc.workspace = true
+thiserror.workspace = true
+bytemuck.workspace = true
+serde_json.workspace = true
+serde.workspace = true
+# Compressed audio for Gemma 4 / Qwen3-ASR input (pure Rust; MP3, FLAC, Ogg Vorbis, AAC-LC and ALAC in MP4/M4A or raw ADTS, Vorbis in WebM).
+# Opus (the Ogg / WebM packets symphonia demuxes): pure Rust, no unsafe, RFC 8251 conformant.
+opus-decoder = "0.1.1"
+symphonia = { version = "0.6.1", default-features = false, features = ["mp3", "flac", "ogg", "vorbis", "aac", "alac", "isomp4", "mkv", "id3v2"] }

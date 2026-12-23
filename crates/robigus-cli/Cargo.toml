@@ -1,0 +1,31 @@
+[package]
+name = "robigus-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "robigusd"
+path = "src/bin/robigusd.rs"
+
+[[bin]]
+name = "robigus"
+path = "src/bin/robigus.rs"
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+clap.workspace = true
+libc.workspace = true
+robigus-engine = { path = "../robigus-engine" }
+robigus-federation = { path = "../robigus-federation" }
+robigus-gguf.workspace = true
+robigus-sysfs.workspace = true
+robigus-server = { path = "../robigus-server" }
+robigus-tok = { path = "../robigus-tok" }
+robigus-vk = { path = "../robigus-vk" }
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+ureq = { version = "3", default-features = false, features = ["rustls", "json"] }
+sha2.workspace = true

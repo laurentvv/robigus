@@ -1,0 +1,141 @@
+# Architecture
+
+```mermaid
+flowchart TD
+    Clients["Clients: OpenAI / Anthropic SDKs, Claude Code, Web UI, robigus top"] --> Server["robigus-server: axum HTTP + SSE, batcher, power governor"]
+    Server --> Engine["robigus-engine: model executors, sampler, MTP, prefix cache"]
+    Server --> Fed["robigus-federation: llama-server bridge, fleet bridge, parity oracle"]
+    Server --> Sysfs["robigus-sysfs: amdgpu telemetry, VRAM budget, idle sleep"]
+    Engine --> Tok["robigus-tok: tokenizers, chat templates, JSON grammar"]
+    Engine --> KV["robigus-kv: paged KV allocator, radix prefix tree, disk cache"]
+    Engine --> VK["robigus-vk: Vulkan compute runtime + GLSL kernels"]
+    Engine --> HIP["robigus-hip: optional HIP backend (hiprtc kernels, HIP graphs)"]
+    Engine --> CPU["robigus-cpu: x86-64 fallback kernels"]
+    Engine --> GGUF["robigus-gguf: mmap GGUF parser, dequantization, presets"]
+```
+
+## Crates
+
+| Crate | Responsibility |
+| :--- | :--- |
+| `robigus-gguf` | Zero-copy `mmap` GGUF v2/v3 parsing (validated against malformed files), reference dequantization for all formats, the model catalog and `models-preset.ini`. |
+| `robigus-tok` | SentencePiece and byte-level BPE tokenizers (pre-tokenizers matching llama.cpp's), chat templates (built-in plus the model's own Jinja template), the reasoning-budget governor and the JSON grammar used for JSON mode. |
+| `robigus-kv` | The paged KV allocator (16-token pages), the radix tree that shares prompt prefixes between requests, and the disk-backed prefix cache. |
+| `robigus-vk` | The Vulkan runtime on `ash`: device and memory management, a command recorder with push descriptors and deferred barriers, and the GLSL compute kernels compiled to SPIR-V at build time. |
+| `robigus-hip` | The optional HIP backend: loads `libamdhip64` / `libhiprtc` at run time, JIT-compiles its kernels (cached on disk) and records decode steps as HIP graphs. |
+| `robigus-cpu` | CPU kernels (AVX2/FMA build flags): quantized matvecs and transformer ops, used by the CPU backend, as the reference in tests, and for MoE experts offloaded to the CPU. |
+| `robigus-engine` | Model loading and execution: one executor per backend and model family, the generation loop, sampling, speculative decoding and prefix reuse. |
+| `robigus-server` | The HTTP API, request batching, model residency and idle sleep. |
+| `robigus-federation` | The `llama-server` bridge for architectures Robigus does not implement, the fleet bridge, and the llama.cpp logit oracle used by `robigus parity-test`. |
+| `robigus-sysfs` | `amdgpu` sysfs / hwmon telemetry (VRAM, GTT, power, temperature, load) and the VRAM / idle governor. |
+| `robigus-cli` | The `robigusd` server binary and the `robigus` command line. |
+
+## Executors
+
+`NativeEngine` (in `robigus-engine`) owns one executor, chosen by architecture and backend:
+
+| Executor | Models | Backend |
+| :--- | :--- | :--- |
+| `VkExec` | `llama`, `phi3`, `olmo2`, `gemma2`, `qwen2`, `qwen3`, `qwen3moe`, `minicpm5_moe`, `nanbeige`, `gemma3`, `gemma4`, `qwen3vl`, `lfm2`, `lfm3`, `qwen35` | Vulkan |
+| `Qwen4VkExec` | `qwen4exp` | Vulkan (dense layers and routed experts on the GPU; experts split between VRAM and host-visible memory) |
+| `Qwen4Exec` | `qwen4exp` | CPU (reference, also the PLE gather and the fallback for layers whose experts fit nowhere) |
+| `XingExec` | `xing4_0` | Vulkan (+ CPU for offloaded experts) |
+| `InklingExec` | `inkling2_loop` | Vulkan (+ host memory for experts that do not fit VRAM) |
+| `HipExec`, `XingHipExec`, `InklingHipExec` | as above | HIP |
+| `CpuExec` | dense and hybrid models | CPU |
+
+The Qwen3-ASR speech model combines an audio encoder (`qwen3a`) with a `qwen3vl` text decoder run
+by `VkExec`.
+
+A decoded token is normally one GPU submission: all layers are recorded into a single command
+buffer with barriers only where data dependencies require them, and greedy sampling can run on
+the GPU (`argmax`) so only a token id is read back. Prefill processes the prompt in chunks of 256
+or 512 tokens (the larger size when the model leaves enough VRAM free).
+
+## Kernels
+
+Matrix multiplications quantize activations to int8 and use integer dot-product instructions
+(`dotPacked4x8`), with one scale fix-up per weight block. Decode (1 to 8 tokens) uses matvec
+kernels; prefill uses tiled matmuls (64 rows × 128 tokens per workgroup) with split-K for
+small, deep matrices. All 23 weight formats the Vulkan backend accepts have a GPU path (`Q4_1`, `Q8_1`, `MXFP4` and the other GGML types are rejected at load on Vulkan). Attention uses flash-attention style
+kernels for prefill and split-K kernels for decode, where workgroups split the context and a
+grouped-query variant reads each K/V row once for all query heads that share it.
+
+Kernels assume subgroups of at least 32 lanes. On drivers that could run them narrower
+(Intel), every pipeline is pinned to 32 lanes; on AMD only the prefill matmuls are, because they
+measured faster at wave32 while the matvecs are faster at RADV's default.
+
+## KV cache and prefix reuse
+
+The KV cache is divided into 16-token pages. Dense and hybrid models on Vulkan store K/V as
+8-bit blocks (32 values + one scale), which fits about 1.8× the context of FP16; MLA (Xing) and
+Inkling keep FP16, and the HIP backend uses FP16 unless `ROBIGUS_HIP_Q8_KV=1` or `ROBIGUS_KV_QUANT` selects a quantized layout (q8, k8v4, q4). With `ROBIGUS_KV_GTT=1`
+the cache lives in system RAM.
+
+A radix tree over 16-token chunks maps prompt prefixes to pages, so a new request that starts
+with an already-processed prefix (the same system prompt, the previous turns of a chat) only
+prefills the rest. Unused pages are evicted least-recently-used. Models with recurrent layers
+(DeltaNet, short convolutions) also need the recurrent state at the resume point: during prefill the
+engine snapshots it (host memory, LRU, `ROBIGUS_REC_SNAP_MB` budget) at page-aligned positions, every
+`ROBIGUS_REC_SNAP_EVERY` tokens plus one just before the end of the prompt, and a later prompt resumes
+from the longest snapshot still covered by KV pages. A resumed run finishes the prompt in a smaller batch than a full prefill would, so floating-point rounding can differ slightly and a near-tie greedy token may differ between the two. Executors with their own position-indexed KV keep
+one state per request instead, for the next chat turn to resume from: Qwen4 and Nemotron-H take it at the start of the
+prompt's final `<|im_start|>` turn (the next turn re-renders the generation header) once the text before it reaches
+`ROBIGUS_LINEAR_SNAP_MIN` tokens, Inkling and NemoChonk at the end of
+the prompt (`[/INST]` prompts are a prefix of the next turn's). Xing's per-position KV resumes any common prefix of the
+previous sequence. Qwen4 also parks up to `ROBIGUS_PARK_SEQS` earlier sequences in host memory (their whole caches and
+state, with their resume points): a request that cannot continue the live sequence parks it first, and one that extends
+a parked sequence copies it back, so an agent's side requests or a switch between chats do not cost a full prefill.
+
+With `ROBIGUS_KV_CACHE_FILE`, cached prefixes are written to disk when the model is unloaded
+(8-bit compressed, tagged with the model file and KV layout) and restored on the next matching
+prompt.
+
+Prompts longer than the context are trimmed on the OpenAI routes (system message + the most
+recent turns that fit, leaving room for the reply).
+
+## Speculative decoding (MTP)
+
+Qwen3.5-family models can carry a NextN "multi-token prediction" head. `MtpDrafter` runs it on
+the GPU to draft 1–3 tokens ahead; the main model then verifies them in one batched pass and
+keeps the longest correct prefix. The verify pass and normal decoding use bit-identical kernels,
+so greedy output is exactly the same with MTP on or off (`ci/mtp_lossless.sh` checks this). For
+recurrent layers, the state after each drafted token is snapshotted so rejected drafts can be
+rolled back.
+
+## Batching
+
+The server's batcher runs one model at a time. For dense models it keeps up to 8 requests in
+flight and advances all of them with one batched forward pass per step, admitting new requests
+between steps.
+
+Hybrid models (Qwen3.5 / 3.8, LFM) on Vulkan and HIP also batch: every sequence owns a device copy of its
+recurrent state, the projections and FFN run batched across sequences, and only the recurrent
+step itself (conv + DeltaNet / ShortConv, which are inherently per sequence) runs once per slot on
+that slot's state. A lone request still takes the single-request path (MTP, prompt lookup, prefix
+snapshots); slots are used when another request for the model is already waiting, so a request
+that arrives mid-generation waits for that generation to finish. If the GPU has no memory for
+another sequence state, the request waits for a running one to finish. Qwen4 (`qwen4exp`, Vulkan) batches the
+same way, but its KV and sparse-indexer caches are per-layer contiguous buffers rather than engine pages, so each
+sequence owns a whole cache set (KV, indexer keys, DeltaNet states, PLE history, token history) that grows on its own
+from 2k tokens; loading and saving a slot swaps buffer handles instead of copying. Xing and Inkling (MoE) still
+process one request at a time.
+
+## Memory planning for large models
+
+At load time Robigus measures free VRAM and sizes the KV cache to fit, shrinking the context if
+necessary. MoE models place as many expert layers as fit in VRAM and keep the rest in host
+memory (GTT, read over PCIe) or, for Xing, compute them on the CPU. Inkling prioritizes its
+looped middle layers for VRAM because they run three times per token.
+
+## Power management
+
+`robigus-sysfs` reads the GPU's sysfs counters. After the idle timeout the server drops the engine,
+which destroys the Vulkan device and lets the GPU clock down; the next request reloads the model
+from the page cache.
+
+Models without an MTP head use **prompt lookup** instead: the most recent earlier occurrence of the
+current 3-token n-gram in the prompt and output so far proposes up to 3 following
+tokens, which go through the same verify and rollback path. It costs no extra model pass, helps
+most on code editing and agent work where output repeats input, and backs off for a while after
+several fully rejected proposals. JSON mode and reasoning budgets disable it. Hybrid models with ShortConv layers (LFM) draft one token on Vulkan and do not use it on HIP, where those layers cannot roll back a multi-token verify.

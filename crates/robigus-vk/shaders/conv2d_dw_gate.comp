@@ -1,0 +1,27 @@
+#version 460
+// Gated depthwise 3x3 convolution of the LFM3-VL vision encoder. Rows of `p` hold three parts of d values (a, b, c) per
+// patch in raster order; o[y][x][ch] = b[y][x][ch] * sum_{i,j} w[ch][i][j] * (a * c)[y + i - 1][x + j - 1][ch], with
+// zeros outside the image.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer P { float p[]; };
+layout(set = 0, binding = 1) readonly buffer W { float w[]; };
+layout(set = 0, binding = 2) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC { uint d; uint pw; uint ph; } pc;
+void main() {
+    uint ch = gl_GlobalInvocationID.x;
+    if (ch >= pc.d) return;
+    int t = int(gl_WorkGroupID.y);
+    int y = t / int(pc.pw), x = t % int(pc.pw);
+    float s = 0.0;
+    for (int i = 0; i < 3; i++) {
+        int yy = y + i - 1;
+        if (yy < 0 || yy >= int(pc.ph)) continue;
+        for (int j = 0; j < 3; j++) {
+            int xx = x + j - 1;
+            if (xx < 0 || xx >= int(pc.pw)) continue;
+            uint r = uint(yy * int(pc.pw) + xx) * 3u * pc.d + ch;
+            s += w[ch * 9u + uint(i * 3 + j)] * p[r] * p[r + 2u * pc.d];
+        }
+    }
+    o[uint(t) * pc.d + ch] = p[uint(t) * 3u * pc.d + pc.d + ch] * s;
+}

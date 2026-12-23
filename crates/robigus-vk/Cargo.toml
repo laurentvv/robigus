@@ -1,0 +1,14 @@
+[package]
+name = "robigus-vk"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ash.workspace = true
+bytemuck.workspace = true
+half.workspace = true
+thiserror.workspace = true
+robigus-gguf.workspace = true
+
+[dev-dependencies]
+robigus-cpu = { path = "../robigus-cpu" }

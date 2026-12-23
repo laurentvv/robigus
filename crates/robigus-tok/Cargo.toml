@@ -1,0 +1,15 @@
+[package]
+name = "robigus-tok"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+robigus-gguf.workspace = true
+rustc-hash.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+unicode-general-category = "1.1"
+minijinja = { version = "3", features = ["json", "preserve_order", "loop_controls", "builtins", "multi_template", "serde", "fuel"] }
+minijinja-contrib = { version = "3", features = ["pycompat"] }
+serde_json = { workspace = true, features = ["preserve_order"] }

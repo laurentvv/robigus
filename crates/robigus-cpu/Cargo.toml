@@ -1,0 +1,9 @@
+[package]
+name = "robigus-cpu"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+robigus-gguf.workspace = true
+half.workspace = true
+rayon.workspace = true

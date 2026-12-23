@@ -1,0 +1,235 @@
+# Configuration
+
+## `robigusd` options
+
+| Option | Default | Meaning |
+| :--- | :--- | :--- |
+| `--host ADDR` | `127.0.0.1` | Listen address. A non-loopback address also accepts non-loopback `Host` headers. |
+| `--port N` | `8090` | Listen port. |
+| `--compat-port N` | — | Serve the same routes on a second port. |
+| `--models-dir DIR` | `$ROBIGUS_MODELS_DIR` or `~/models` | Where GGUF models are found (`.gguf` files, `mmproj-*` files for audio). |
+| `--extra-models-dir DIR` | — | A second directory to scan. |
+| `--presets FILE` | `<models-dir>/models-preset.ini` | Per-model presets (below). |
+| `--sleep-idle-seconds N` | `120` | Unload an idle model and release the GPU after N seconds (`0`: use `sleep-idle-seconds` from the preset file's `[*]` section, else 120). |
+| `--max-ctx N` | `131072` for Qwen4 (`qwen4exp`), `16384` for other models | Context window per request; a value given applies to every model. Clamped per model to its training context and to the VRAM free at load time. Qwen4 caches grow on demand, so its long default costs nothing for short chats. |
+| `--native-vision BOOL` | true | Serve vision models (Qwen3-VL, Qwen3.5, Qwen4, LFM3-VL, Gemma 3, Gemma 4, Muse Glimmer: decoder + `mmproj` in the same directory) with the native engine, with image input (and audio input on Gemma 4 E2B / E4B / 12B); `false` keeps them on the llama-server bridge. See SERVER.md. Also `ROBIGUS_NATIVE_VISION`. |
+| `--vision-max-tokens N` | 2048 | Most decoder tokens one image may take (Gemma 4: at least 70; Gemma 3 and Gemma 4 12B+ at most 256). Also `ROBIGUS_VISION_MAX_TOKENS`. |
+| `--kv-pages N` | twice the context | Number of 16-token KV pages (shared by the prefix cache and concurrent requests). On Vulkan the pool is capped so that one KV buffer stays under 4 GiB (a larger buffer cannot be addressed and silently produces garbage), so the default of twice the context is reduced for large contexts on models with big KV per token (Qwen3-4B at 32k: 3185 pages instead of 4096). Also `ROBIGUS_KV_PAGES`. |
+| `--backend vk\|hip\|cpu` | `vk` | GPU backend: Vulkan, HIP (needs the ROCm runtime at run time), or the CPU fallback. |
+| `--api-key KEY` | — | Require this key on every endpoint except `/`, `/ui` and `/health`. Also `ROBIGUS_API_KEY`. |
+
+Logging uses `RUST_LOG` (e.g. `RUST_LOG=info`).
+
+## `robigus` command line
+
+| Command | Purpose |
+| :--- | :--- |
+| `robigus hw` | GPU / CPU / Vulkan / HIP telemetry and capabilities |
+| `robigus hw --measure` | Adds copy rates on the selected Vulkan device: host to VRAM and back, VRAM to VRAM, the copy queue at full width and at the narrow width prefill overlap uses. Host-memory reads bound every model that does not fit in VRAM (host layers, expert-cache fills, host-resident experts), so a low host figure explains slow offloaded decode: a PCIe 4.0 x16 card reads ~28 GB/s, 3.0 x16 or 4.0 x8 ~14, a chipset or x4 slot less. Run it with the GPU otherwise idle. RX 6700 XT: 28.3 / 28.2 / 152 / 28.3 / 14.3 GB/s. |
+| `robigus inspect` | List models in the models directory with architecture, size and quant types |
+| `robigus run --model M --prompt P` | Generate from a raw prompt (`--max-tokens`, `--temp`, `--max-ctx`, `--backend`) |
+| `robigus bench` | Prefill / decode throughput of every local model as a Markdown table (`--filter`, `--prompt-tokens`, `--decode-tokens`, `--backend`) |
+| `robigus count-test` | Long-context correctness check: continue "Counting: 1, 2, …, N," on every native model |
+| `robigus parity-test` | Compare logits against the CPU path and llama.cpp (needs the parity oracle, see [DEVELOPMENT.md](DEVELOPMENT.md)) |
+| `robigus mtp-test` | Check that a model's MTP draft head agrees with the main model |
+| `robigus asr --wav FILE` | Transcribe a WAV file with Qwen3-ASR (`--model`, `--mmproj` default to the ones in the models directory) |
+| `robigus top` | Live terminal dashboard of a running `robigusd` (`--addr`, `--api-key`) |
+
+`robigus chat --max-ctx N` is passed on to the `robigusd` it starts; without it that `robigusd` uses its own per-model default.
+`robigus assess --ctx` (plan for this many tokens) and `robigus connect --context` (listed for models that are not loaded)
+default to 131072 for Qwen4 and 32768 for other models; a value given wins.
+
+`robigus run` sends the prompt as is; apply the model's chat format yourself (or use `robigusd`, which
+renders chat templates).
+
+## Model presets
+
+`models-preset.ini` (llama.cpp's router preset format) holds per-model defaults. `[*]` applies to
+every model; a section named after a model (its file name without `.gguf`) overrides it.
+
+```ini
+version = 1
+
+[*]
+sleep-idle-seconds = 120
+
+[Qwen3.5-4B-Q4_K_M]
+temp = 0.6
+top-p = 0.95
+top-k = 20
+```
+
+### Router presets
+
+A file written for `llama-server --models-preset` works as it is: `robigusd --presets models.ini --port 8089`.
+A section with a `model` key is a model of its own, asked for by the section's name, wherever its file is:
+
+```ini
+[vision]
+model = D:/models/Qwen3VL-8B-Instruct-Q4_K_M.gguf
+mmproj = D:/models/mmproj-Qwen3VL-8B-Instruct-Q8_0.gguf
+c = 114688
+```
+
+Keys read there: `model`, `c` / `ctx-size` (`--max-ctx` overrides it for every model), `mmproj`, `no-mmproj`,
+`chat-template-file`, the sampling and draft keys below. Placement keys (`ngl`, `n-cpu-moe`, `fit`, `ot`, `np`, `ctk`…)
+are ignored: Robigus places the layers itself. One model is loaded at a time, on the first request that names it. A section
+whose file is missing answers 404, never with another model.
+
+### Draft models per model
+
+For dense models that spill to host memory, a small same-family model can speed up decoding
+(speculative decoding; output is unchanged, see `ROBIGUS_DRAFT_MODEL` below for when it pays off).
+Set it per model in the preset file instead of for the whole server:
+
+```ini
+[gemma-3-27b-it-Q4_K_M]
+draft-model = gemma-3-1b-it-Q4_K_M   ; a catalog model id, or a path to a .gguf
+draft-tokens = 5                      ; tokens drafted per verify step (default 5)
+```
+
+`draft-model` overrides `ROBIGUS_DRAFT_MODEL` for that model; `none` (or `off`) disables the draft for it,
+including in `[*]` for every model that has no entry of its own. A draft that cannot be found, is
+the model itself, or has an incompatible vocabulary is ignored with a log message. The draft's size
+is counted when the server plans VRAM, and it loads before the target so it gets its VRAM first.
+
+Keys Robigus's native engine uses for sampling defaults (requests override them): `temp`, `top-p`,
+`top-k`, `min-p`, `repeat-penalty`, `presence-penalty`, `frequency-penalty`. Built-in defaults:
+temperature 0.7, top-p 0.95, top-k 40, the rest off. Models served through the llama.cpp bridge
+additionally get `c`, `cache-type-k`, `cache-type-v`, `fa`, `n-gpu-layers`, `n-cpu-moe` and `ub`
+passed to `llama-server`.
+
+## Environment variables
+
+### Common
+
+| Variable | Meaning |
+| :--- | :--- |
+| `ROBIGUS_MODELS_DIR` | Models directory (default `~/models`). |
+| `ROBIGUS_API_KEY` | API key (same as `--api-key`). |
+| `ROBIGUS_ALLOW_REMOTE_HOST=1` | Accept non-loopback `Host` headers while bound to loopback (e.g. behind a reverse proxy). |
+| `ROBIGUS_KV_PAGES` | KV page count (same as `--kv-pages`). |
+| `ROBIGUS_KV_QUANT=q8\|k8v4\|hk8v4\|q4\|hq4\|hk4v2` | KV cache layout on Vulkan (default `q8`). A 32-value block is 36 bytes at 8 bits (scale + 32 int8), 20 bytes at 4 bits (scale + nibbles), and 12 bytes at 2 bits (scale + 2-bit codes). `k8v4` keeps K at 8 bits and stores V at 4: **22% less KV memory**, near-lossless (logits against the Q8 cache, 4-4.6k-token prompts: Qwen3-4B KL 0.0004-0.006, Gemma 3 4B 0.0002-0.002; the same top-1 token everywhere); `hk8v4` adds full-head Walsh-Hadamard rotation on V for even lower V quantization error at the same -22% memory. `q4` stores both at 4 bits: **44% less KV memory** (Qwen3-4B at 3000 pages 3.9 -> 2.2 GB, so the same VRAM holds about 1.8x the context) at a small quality cost (Qwen3-4B KL 0.02-0.05, Gemma 3 4B 0.005-0.01; the K side dominates, keys at 4 bits alone give KL 0.015-0.15 on Qwen3-4B, values alone <= 0.003). `hq4` applies a normalized Walsh-Hadamard rotation per head before 4-bit quantization (and un-rotates attention output): the **same 44% KV memory savings as `q4`** with **2.5-3.0x lower KL divergence** vs `q8` (4k-token `kv-probe`: Qwen3.5-4B KL `0.0098 -> 0.0038`, Gemma 3 4B `0.0718 -> 0.0242`, Gemma 4 E4B `0.0916 -> 0.0359` with 4/4 top-1 match) and unchanged 4k prefill/decode speed. `hk4v2` (Vulkan) keeps Hadamard-rotated 4-bit K and compresses Hadamard-rotated V to RMS-calibrated Lloyd-Max 2-bit (32 bytes per K+V pair vs 72 for `q8`: **56% less KV memory / 2.25× smaller than `q8` / 4× smaller than FP16**). Decode speed is unchanged at 12k context (148.8 / 148.6 / 149.0 tok/s for q8 / k8v4 / q4) and prefill is about 1% faster. A needle-in-a-haystack at 12k tokens finds 10/10 on all three layouts (Qwen3-4B, Gemma 3 4B). Applies to the generic Vulkan executor (dense, hybrid, Gemma, Qwen4) and the MTP drafter; on HIP it selects the quantized layout once it is on (see `ROBIGUS_HIP_Q8_KV`; HIP's default is FP16, so `k8v4` / `hk8v4` / `q4` / `hq4` there turn the quantized cache on); the CPU executor and the MLA models (Xing, Inkling) ignore it. The disk KV cache and the prefix cache are tagged with the layout, so entries of different layouts never mix. |
+| `ROBIGUS_CONTEXT_SHIFT=0` | Disables mid-generation sliding-window context shifting (default `1` on pure-attention text generations). When enabled, hitting `max_ctx` during a long reply drops the oldest ~25% of middle tokens (keeping the system prompt head and most recent ~75%) and continues generating instead of stopping with `finish_reason=length`. |
+| `ROBIGUS_GPU_KIND=apu\|discrete` | Overrides the APU / discrete decision used for memory budgeting (amdgpu sysfs has no integrated-GPU flag, so by default a GPU with <= 2 GiB of VRAM and a larger GTT counts as an APU, whose budget is VRAM + GTT clamped by free host RAM). Set `discrete` for a small discrete card taken for an APU, or `apu` to force the unified accounting. |
+| `ROBIGUS_VRAM_RESERVE_MB=N` | VRAM (MiB) the Vulkan weight placement keeps free for the KV cache, activations and driver overhead on a discrete GPU (default: the KV pool size plus 512). Layers of a dense / hybrid model that do not fit under that line stay in host memory (`robigus: weights exceed free VRAM: layers N.. stay in host memory`), which is much slower. Lower it to keep more layers on the GPU, raise it if a load fails with an out-of-memory error. Measured on a 12 GB RX 6700 XT with the desktop idle: a 10.1 GiB model with 2048 context used about 0.55 GiB beyond its weights. |
+| `ROBIGUS_KV_GTT=1` | Keep the KV cache of dense / hybrid models in system RAM (host-visible GPU memory) instead of VRAM: context is then limited by RAM, at some decode speed cost. |
+| `ROBIGUS_KV_CACHE_FILE=PATH` | Persist the prefix KV cache to this file when a model is unloaded and restore matching prefixes after a restart (Vulkan, non-hybrid models). The file is tagged with the model and KV layout, so it never feeds one model's KV into another, but it holds one model at a time: when several models share a path, each unload replaces the previous model's entries. |
+| `ROBIGUS_REC_SNAP_MB=N` | Host-memory budget for recurrent-state snapshots used for prefix reuse on hybrid models (default 1536, `0` disables). A 27B DeltaNet model needs ~150 MiB per snapshot. |
+| `ROBIGUS_REC_SNAP_MIN=N` | Shortest prompt (tokens) that gets recurrent-state snapshots (default 1024). Capturing one splits the prefill, which costs an extra pass over the weights (~0.2-0.4 s on a 27B), more than a short prompt is worth. |
+| `ROBIGUS_REC_SNAP_EVERY=N` | Tokens between periodic recurrent-state snapshots during prefill (default 2048, rounded to 16). |
+| `ROBIGUS_N_CPU_MOE=N` | MoE models on Vulkan / HIP (Xing, Inkling, Qwen3 MoE, Gemma 4 MoE): number of layers whose experts stay in host memory. By default derived from the free VRAM at load: as few layers as keep the weights plus a KV / scratch reserve on the device, so a card with room for the whole model keeps none in host memory. Free VRAM comes from amdgpu's sysfs when the selected GPU is AMD on Linux, else from the driver's `VK_EXT_memory_budget` (NVIDIA, Intel, Windows; `robigus hw` shows it; on an integrated GPU capped by the available RAM), else the device-local heap less 768 MiB. The same figure sizes the KV budget, the expert caches, the prefill chunks and the GPU / host layer split of every executor. Only with no figure at all does it fall back to 8 (Xing up to 11 GiB), 12 (Inkling) or 0 (Qwen3 / Gemma 4 MoE), the values for a 12 GB card. The host and device expert kernels round differently, so greedy text depends on N (and so on the free VRAM at load: Qwen3-30B-A3B diverges after ~30 tokens between N = 0, 12 and 26, identically on every run for a fixed N): pin N for reproducible output. An N so large that no layer is resident (40 of 48 on a 12 GB card) loses the device. |
+| `ROBIGUS_DISABLE_MTP=1` | Turn speculative decoding off. |
+| `ROBIGUS_DRAFT_MODEL` | Path of a small GGUF to use as a speculative-decoding draft model for dense (non-hybrid) models. The draft proposes tokens that the target verifies in one batched pass, so output is identical to normal decoding (greedy and seeded-sampled). The draft's vocabulary must be a prefix of the target's (same family, e.g. `gemma-3-1b-it` for `gemma-3-27b-it`); otherwise it is ignored with a message. It loads before the target so it gets its VRAM first. Worth it for models that do not fit in VRAM (PCIe-bound decode): Gemma 3 27B on a 12 GB card went from 2.9 to 4.5 tok/s (+53%) with the 1B draft; for models that fit in VRAM the draft costs about as much as it saves, and MoE models gain nothing when their experts live in host memory (a verify pass touches the experts of every drafted token: Qwen3-30B-A3B with a 1.7B draft accepted 100% of drafts and still ran at 30 tok/s, the same as without). A lone request runs on the single-request path (see `ROBIGUS_HYBRID_SOLO`). |
+| `ROBIGUS_DRAFT_TOKENS` | Tokens drafted per verify step with a draft model (default 5, 1-12). Longer passes stop being free: on the Gemma 3 27B setup 4 and 6 were best and 8 was slower. |
+| `ROBIGUS_DFLASH` | Set to `0` to disable automatic DFlash / DFlash-2 block-diffusion speculative decoding (on by default when a matching `dflash-*.gguf` sibling sits next to the model, e.g. `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf`). Supports lossless greedy verification, exact rejection sampling at `temperature > 0`, and multi-turn prefix reuse. |
+| `ROBIGUS_DFLASH_MODEL` | Explicit path to a DFlash / DFlash-2 `.gguf` drafter file (overrides sibling auto-discovery). |
+| `ROBIGUS_DFLASH_GTT` | Set to `1` to force DFlash weights into host-visible GTT instead of VRAM (automatic when free VRAM is tight, so target layers stay resident). |
+| `HF_TOKEN` | unset | Hugging Face token for the Download page (gated or private repositories); `HUGGING_FACE_HUB_TOKEN` or `~/.cache/huggingface/token` work too. |
+| `ROBIGUS_HYBRID_SOLO` | Hybrid models (Qwen3.5, Qwen4, LFM) run a lone request on a single-request path with MTP and prompt lookup, and a request that arrives meanwhile waits for it to finish. By default the server switches to batched slots for 30 s after it sees overlapping requests (a request arriving while another is still being answered; a client's next turn sent right after the previous answer does not count) (a one-time wait, then concurrent requests interleave). `1` or `always`: never switch (best single-user speed). `0`: always use slots (about 11-16% slower for one request, 1.4-1.6x the throughput of 2-4 concurrent requests, no head-of-line blocking; Qwen4: about 10% slower for one request, 1.7x the throughput of 4). |
+| `ROBIGUS_EXPERT_TRACE` | Diagnostic for Xing and Inkling on Vulkan: file that receives, for every decoded token, the routed expert ids of each layer slot (one byte per id, `n_used` per slot; the server prints the layout on the first token). For measuring routing skew and cache hit rates; slows decoding a little. Prefill is not traced. |
+| `ROBIGUS_EXPERT_STATS` | Qwen3-MoE and Gemma 4 MoE on Vulkan with the expert cache: print the cache's hit/miss totals, with the per-layer miss rate, every N decoded tokens (e.g. `300`). Qwen3-30B-A3B at the default setting measured a 17.6-18.9% miss rate over 6 different prompts, from 5% to 33% per layer. |
+| `ROBIGUS_XING_MLA_UNABS=0` | Xing on Vulkan: keep prefill attention absorbed. By default a prefill chunk of 256+ tokens decompresses each 4096-key range of the latent cache into per-head keys and values (a transposed copy of `attn_k_b`, ~85 MiB of VRAM for 40 layers, and `attn_v_b`) and runs plain multi-head attention over 192 + 128 dims per key instead of 576 + 512. RX 6700 XT, Xing 4.0 IQ3_M prefill: 646 -> 683 tok/s at 256 tokens, 906 -> 1023 at 512, 805 -> 985 at 1k, 603 -> 854 at 4k, 272 -> 519 at 16k; decode and expert placement unchanged. Needs `VK_VALVE_shader_mixed_float_dot_product` (else always absorbed); HIP is unchanged. Different rounding from the absorbed path (decompressed keys and values in fp16, latent rows quantized to int8 for the matmuls): logits against the fp32 CPU path, 256-1024-token prompts, KL 0.003-0.014 against 0.003-0.010 absorbed, same top-1 token. |
+| `ROBIGUS_EXPERT_CACHE` | Routed-experts models whose experts do not all fit in VRAM: target number of experts (of 128) each host-resident layer keeps in a VRAM LRU cache for decoding. Default: `24` for Inkling, `32` for Qwen3-MoE and Gemma 4 MoE, `16` for Xing (64 experts per layer; the target is in experts of that layer, capped at 3/8 of them); `0` disables; values above 48 are capped (a cache that big leaves no layer resident and no VRAM headroom). The cache is paid for by keeping fewer layers fully resident (same total VRAM, minus some headroom), and decoding reads cached experts from VRAM instead of over PCIe. Output is identical to the uncached run with the same layers resident. Sweep on a 12 GB RX 6700 XT, 1.4k-token prompt, decode / prefill tok/s at targets 0 (off) / 16 / 24 / 32 / 40 / 48: Qwen3-30B-A3B Q4_K_M 33 / 45 / 50 / 60 / 64 / 69 decode and 457 / 416 / 389 / 375 / 353 / 329 prefill; Gemma 4 26B-A4B (MTP on) 37 / 36 / 55 / 70 / 74 / 74 and 466 / 426 / 403 / 393 / 373 / 355; Inkling 2 Mini Q4_K_XL (to 40) 26 / 31 / 35 / 36 / 37 and 647 / 751 / 710 / 529 / 489 (past 24 the prefill chunk shrinks from 2048 to 1024). The defaults are the best total time for a 2k prompt with a 400-token reply (Qwen3: 16.5 s off, 12.0 s at 32; Gemma 4: 15.2 -> 10.8; Inkling: 18.5 -> 14.2), and still ahead for an 8k prompt with a 300-token reply. Xing 4.0 IQ3_XXS (target 0 / 8 / 12 / 16 / 20 / 24): decode 37.6 / 39.5 / 40.1 / 40.6 / 40.9 / 40.9 tok/s, prefill 849 / 856 / 849 / 840 / 831 / 823, so only about +8% (its routing is less reusable and 30 of 38 layers were already resident). The HIP backend has the same expert cache for Inkling, Xing, Qwen3-MoE, and Gemma 4 MoE: Inkling decode 22.9 -> 29.0 tok/s on a short prompt and 16.2 -> 18.8 after a 1.6k prompt (prefill 210 -> 171), Xing 42.5 -> 44.8 (23.3 -> 23.9 after a 1.6k prompt, prefill unchanged); output is identical. Raise it for long replies, lower it (or use `0`) for long prompts with short answers. The host-memory footprint grows by about one layer per layer demoted (0.34 GiB for Qwen3-30B-A3B, 0.57 GiB for Inkling). `ROBIGUS_EXPERT_TRACE` records the routing these caches are tuned on. |
+| `ROBIGUS_PROMPT_LOOKUP=0` | Turn off prompt-lookup speculative decoding, which models without an MTP drafter use by default: tokens that followed an earlier occurrence of the current `[6, 4, 3]`-gram are drafted (`3` tokens on recurrent/hybrid models incl. Nemotron-H Mamba-2, adaptive `3 -> 5 -> 7` tokens on pure-attention Vulkan models) and verified in one batched pass (lossless; backs off while drafts are rejected). |
+| `ROBIGUS_MTP_DRAFTS=1..3` | Draft tokens per speculative step (default 2). |
+| `ROBIGUS_MTP_FROM=PATH` | Borrow the NextN MTP head from another GGUF of the same model when the loaded file has none (e.g. a Qwen3.8 IQ2_S quant). |
+| `ROBIGUS_SEED=N` | Fixed sampling seed (default: random per request). |
+| `LLAMA_CPP_DIR` | llama.cpp checkout used for the `llama-server` bridge and, at build time, the parity oracle (default `~/llama.cpp`). |
+| `MERGEN_SERVER_URL` | Fleet server for `fleet:` models (default `127.0.0.1:8088`). |
+
+### Performance tuning (Vulkan)
+
+Defaults are tuned on an RX 6700 XT; these exist mainly for experiments
+([PERFORMANCE.md](PERFORMANCE.md) explains each choice).
+
+| Variable | Default | Meaning |
+| :--- | :--- | :--- |
+| `ROBIGUS_PREFILL_CHUNK` | 512 / 256 | Tokens per prefill chunk (512 for models up to half the VRAM, else 256; can only be lowered). |
+| `ROBIGUS_PREFILL_Q256=1` | off | Coarser int8 activation scales in prefill (one per 256 values): a few % faster, slightly less accurate. |
+| `ROBIGUS_MMQ=0` | on | Disable the int8 prefill matmuls (use fp16 tiles). |
+| `ROBIGUS_QMV_INT8=0` | on | Disable the int8 decode matvecs (K-quants, IQ formats, NVFP4, PTQ1_0, Q8_0, Q5_0, Q4_0). |
+| `ROBIGUS_QMMT_MIN` | 9 | Smallest batch that uses tiled matmuls. |
+| `ROBIGUS_QMM_TN16` | auto (RDNA3+) | Dense int8 prefill GEMM tile width for non-`HAS_MIN` formats: `1` uses wider `TN=16` (`BN=256`, faster on AMD RDNA3/4), `0` keeps `TN=8` (`BN=128`, avoids VGPR spills on RDNA2). |
+| `ROBIGUS_QMM_SPLITK` | 160 | Split-K workgroup target for small-`m` tiled int8 matmuls. |
+| `ROBIGUS_IDX_SLICE` | 128 | Qwen4 `idx_score` scratch slice size in token rows (clamped `16..=16384`), bounding long-context score scratch to ~17 MiB at 128k. |
+| `ROBIGUS_DELTANET_CHUNK=1` | off | Enable chunkwise-parallel DeltaNet (`deltanet_chunk_128`) for large prefill batches (`batch >= 256`, `head_dim == 128`, no snapshots; off by default due to float drift at 185k+ context). |
+| `ROBIGUS_SWIGLU_FUSE=0` | on | Disable fused `swiglu` + Q8 quantization (`quant_swiglu_q8`) on grouped MoE down projections. |
+| `ROBIGUS_LIVE_STATS=0` | on | Silence live `[speed]` prefill and rolling 32-token decode/draft lines on stderr. |
+| `ROBIGUS_ATTN_SPLIT_MIN` | 32 | Context length from which decode attention is split across workgroups. |
+| `ROBIGUS_ATTN_SPLIT_CHUNK` | 64 | Minimum tokens per split (per-head kernel). |
+| `ROBIGUS_ATTN_GQA=0` | on | Disable the grouped-query split attention kernel (head_dim up to 512; Gemma 4 global layers use a 4-head, 512-wide build). |
+| `ROBIGUS_ATTN_PREFILL_512=0` | on | Vulkan: disable the flash prefill attention kernel for head_dim 257-512 (Gemma 4 global layers; falls back to the single-pass wide kernel). |
+| `ROBIGUS_ATTN_GQA_HPW=8` | 4 | Query heads per workgroup in the grouped kernel. |
+| `ROBIGUS_ATTN_GQA_CHUNK` | 32 | Minimum tokens per split (grouped kernel; grows with context). |
+| `ROBIGUS_NO_FDOT2=1` | off | Do not use `VK_VALVE_shader_mixed_float_dot_product` in attention. |
+
+### HIP backend
+
+| Variable | Meaning |
+| :--- | :--- |
+| `ROBIGUS_HIP_Q8_KV=1` | Quantized KV cache on HIP (8-bit; ~1.8× the context of its FP16 default) for dense / hybrid models whose head size is a multiple of 32. `ROBIGUS_KV_QUANT=k8v4`, `hk8v4`, `q4`, `hq4`, or `hk4v2` on HIP also selects the quantized cache in that layout (about 2.3× / 3.2× / 4.0× the FP16 context; `hq4`, `hk8v4`, and `hk4v2` apply full-head Walsh-Hadamard rotation); `ROBIGUS_KV_QUANT=q8` is the same as `ROBIGUS_HIP_Q8_KV=1`. |
+| `ROBIGUS_HIP_FAST_MATH=1` | Compile the matmul kernels with `-ffast-math` (a few % faster; disables MTP, which would no longer be lossless). |
+| `ROBIGUS_HIP_CACHE_DISABLE=1` | Bypass the compiled-kernel cache in `$XDG_CACHE_HOME/robigus/hip`. |
+| `ROBIGUS_HIP_SMALL_BATCH=N` | Prefill chunks of 9..N tokens run their matmuls as groups of 8-row matvecs instead of a 128-token tile (default 31; `0` disables). 11-token prompts prefill 2.2x faster, 15-token ones on a 27B IQ model 3.1x. |
+| `ROBIGUS_EMBD_VRAM=1` | HIP and Vulkan: keep a large untied `token_embd.weight` and Gemma 4's `per_layer_token_embd.weight` in VRAM. By default they live in host-visible memory (they are only gathered, one row per token): frees 400-550 MiB on 9B-27B Qwen models and ~1.8 GiB on Gemma 4 E2B / E4B, at the same speed. The VRAM that frees goes to resident layers when a dense model spills (Qwen3.8-27B Q2_K: 52 -> 55 of 64 layers in VRAM, decode +17%). |
+| `ROBIGUS_HIP_INK_PB=N` | Inkling on HIP: prefill chunk in tokens (default 512; 256 is the fallback when the scratch does not fit). Each chunk re-stages every host-resident expert layer over PCIe, so 512 prefills about 40% faster than 256 on a 3k-token prompt; 1024 was slower again on a 12 GB card. `ROBIGUS_HIP_INK_ATTN_OLD=1` goes back to the previous attention kernels. |
+| `ROBIGUS_QWEN4_VRAM_EXPERTS_MB` | Qwen4 on Vulkan: routed-expert bytes kept in VRAM (auto-sized from the free VRAM: amdgpu's sysfs on an AMD GPU, else the driver's `VK_EXT_memory_budget`, both less a 512 MiB margin, else the `DEVICE_LOCAL` heap less 768 MiB + 256 MiB; fallback 6500); the rest go to host-visible memory (`ROBIGUS_QWEN4_GTT_EXPERTS_MB`: amdgpu's free GTT, else 14500 MiB capped by the available RAM; on Windows with a discrete GPU also by half the RAM less the MTP head, the indexer keys and 1 GiB, and by the available RAM less those and 4 GiB kept for the file cache the n-gram table is read through. That last reserve gives way, up to the available RAM, when less would leave no VRAM for expert caches at `--max-ctx`, and `robigusd` then says free RAM is low), and layers that fit in neither run their experts on the CPU. A load warns when the VRAM cannot hold an expert cache at `--max-ctx`. |
+| `ROBIGUS_QWEN4_PB` | Qwen4 on Vulkan: prefill batch size in tokens (auto-sized: `2048` on 14+ GiB GPUs, `1024` on ≤12 GiB GPUs; override clamped to `256..=3072`). Every chunk streams the host-resident experts over PCIe once, so a bigger chunk helps long prompts, at the cost of expert-cache VRAM for the scratch. UD-IQ4_XS on a 12 GB RX 6700 XT, `3072` against the default `1024`: 2K-token prompt 846 -> 1126 tok/s, 16K 1058 -> 1196 tok/s, chat decode 85 -> 81 tok/s (84 -> 69 cached experts per layer). Worth it for long-prompt work (agents, documents), not for short chats. |
+| `ROBIGUS_QWEN4_PB_LEND` | Qwen4 on Vulkan: a long prompt borrows VRAM from the expert caches for bigger prefill chunks (default `3072` tokens, `0` off). It is used when it saves at least two chunks over `ROBIGUS_QWEN4_PB`: the caches shrink (no weights move), the prompt runs in the bigger chunks, and the caches get their VRAM back at the first decoded token (~0.2 s each way on a 12 GB card). RX 6700 XT, UD-IQ4_XS, default 1024-token chunks: 12K-token prompt 700 -> 789 tok/s, 20K 725 -> 841 tok/s; prompts under ~3K tokens are unchanged. Unlike `ROBIGUS_QWEN4_PB=3072`, decode keeps the full cache afterwards (20K prompt, same text: 63-66 vs 59-64 tok/s, 80.5% vs 76.7% cache hits). Only for single requests; multi-slot batches keep the normal chunk. |
+| `ROBIGUS_QWEN4_NO_STAGE` | Qwen4 on Vulkan: prefill reads host-resident experts in place instead of copying each layer into VRAM staging buffers first. Default on for an APU / integrated GPU (there VRAM and host memory are the same RAM, so the copy is RAM to RAM) and off on discrete cards, where reading over PCIe is slower (RX 6700 XT, 787-token prompt: 378 vs 520 tok/s). `1` forces it, `0` keeps the copies. Output is bit-identical either way. |
+| `ROBIGUS_MUSE_VISION_HOST` | auto | Where the Muse Glimmer vision encoder keeps its 1.9 GB of weights: `1` host memory the GPU reads over the bus, `0` VRAM. By default VRAM when it has the weights plus 1 GiB free when the encoder loads (it loads at the first image, after the decoder), else host memory; oversubscribing VRAM makes the submit fail. Host memory costs ~0.4 s per image on PCIe 4.0. |
+| `ROBIGUS_QWEN4_STAGE_OVERLAP` | Qwen4 on Vulkan: prefill copies the next host-resident layer's experts into a second VRAM staging set on the copy queue while the current layer computes (default on when the GPU has a second compute queue family and some experts live in host memory; about +30-38% prefill on a 12 GB card, bit-identical output; costs one layer of experts, ~416 MiB on UD-IQ4_XS, from the expert cache). `0` copies each layer just before use, as before. |
+| `ROBIGUS_QWEN4_RAW_GTT` | `1` | `qwen4exp` on Vulkan: keeps unpooled raw indexer keys (`ix.raw`, 5.12 KB/token, written once per token and pooled every 16 tokens) in host-visible GTT instead of VRAM (+639 MiB VRAM at 131k context, raising 12 GB max_ctx from 336k to 531k); `0` keeps them in VRAM. |
+| `ROBIGUS_QWEN4_GROW` | `1` | `qwen4exp` on Vulkan: `0` allocates the KV/indexer caches for the whole `--max-ctx` at load (the old behaviour); by default they start at 16k tokens and grow on demand, so a large `--max-ctx` costs nothing for short chats (docs/DESIGN-kv-grow.md). |
+| `ROBIGUS_QWEN4_CAP0` | `16384` | First KV capacity in tokens when growing (tests use a small value to force tier crossings). |
+| `ROBIGUS_QWEN4_SLOT_CAP0` | `2048` | `qwen4exp` on Vulkan: first KV capacity in tokens of each concurrent request's own cache set (it grows in doublings as that request needs; the request running when slots start keeps the solo caches). |
+| `ROBIGUS_QWEN4_SLOT_GTT` | unset | `qwen4exp` on Vulkan: `1` puts every concurrent request's cache set in host-visible GTT (normally only when VRAM is full; tests the fallback). |
+| `ROBIGUS_QWEN4_SHRINK` | `1` | `qwen4exp` on Vulkan: `0` keeps the grown KV capacity after a long request instead of shrinking back when the next request reuses nothing cached. |
+| `ROBIGUS_QWEN4_MIN_SLOTS` | Qwen4 on Vulkan: the smallest per-layer VRAM expert cache the planner will build (default 12; below it the host-resident layers run uncached). With 9 layers resident on a 12 GB card, decode was 34.5 tok/s with no cache, 36.2 with 8 slots, 46.9 with 13 and 53.9 with 31. It used to be 24, which removed the cache for any `--max-ctx` above about 20k. |
+| `ROBIGUS_QWEN4_PROF` | Qwen4 on Vulkan: print per-phase wall times per decoded token (CPU embed, upload, record, GPU + readback), dispatches/barriers per token and the expert-cache hit rate every 32 steps (`ROBIGUS_GPU_PROFILE=1` adds per-kernel GPU times). `ROBIGUS_QWEN4_TRACE=file` writes the routed expert ids per layer. |
+| `ROBIGUS_NEMOCHONK_PROF` | NemoChonk on Vulkan: print the per-token decode split every 32 tokens (GPU work + readback before the CPU-expert layers, CPU expert time, final GPU wait, total) and the expert-cache hit rate when a cache exists. The load line shows the expert placement (VRAM / GTT / CPU-mmap layers and cache slots). |
+| `ROBIGUS_NEMOCHONK_STREAM` | NemoChonk on Vulkan, when some MoE layers run from the CPU: `0` turns off the prefill stream buffer. Otherwise leftover VRAM (after the resident layers, up to the largest CPU-layer expert tensor) holds it, and a prefill chunk of 64+ tokens copies those layers' expert tensors through it, a range of experts at a time, and runs them as a grouped matmul on the GPU (CPU-layer time per 256-token chunk ~280 -> ~130 ms on IQ2_S). The GTT-layer expert cache gets what VRAM is left after it. |
+| `ROBIGUS_NEMOCHONK_STREAM_MB` | Caps the NemoChonk prefill stream buffer (MiB); a tensor larger than the buffer is streamed in several expert ranges. |
+| `ROBIGUS_NEMOCHONK_GTT_STAGE` | NemoChonk on Vulkan: `0` disables staging GTT-resident MoE layers through the VRAM stream buffer during prefill (`>= 64` tokens); on by default (+7% 1K-token prefill). |
+| `ROBIGUS_NEMOCHONK_PB` | NemoChonk on Vulkan: prefill chunk in tokens (32-1024, default 1024). Each chunk re-reads the GTT-resident experts over PCIe and streams the CPU-tier ones through VRAM, so larger chunks prefill faster (IQ2_S, 1024-token prompt: 256 -> 117, 1024 -> 169 tok/s); smaller ones need less VRAM for scratch buffers. |
+| `ROBIGUS_GTT_RESERVE_MB` | NemoChonk on Vulkan: GTT headroom reserved for command submission and staging (default `768` MiB). |
+| `ROBIGUS_NEMOCHONK_WARM_CPU` | NemoChonk on Vulkan (Unix): `0` disables the background `madvise(MADV_WILLNEED)` page-cache warm-up of CPU-mmap MoE layers after load (on by default to avoid cold random NVMe faults on short-prompt decode). |
+| `ROBIGUS_EXPERT_CACHE` (Qwen4) | For Qwen4 the cache is sized from the VRAM left after the resident layers (up to 128 experts per host layer, each host layer gets the same number); `0` disables. `ROBIGUS_EXPERT_CACHE_BYPASS=1` keeps the placement but skips the cache (to check that the cache is lossless). |
+| `ROBIGUS_PLE_PREFETCH` | Qwen4 on Windows: `0` turns off `PrefetchVirtualMemory` on the n-gram table. By default the table pages of a prefill chunk are requested in one call before they are read, and those of the next chunk while the current one computes. No effect on other systems. Results are the same either way. |
+| `ROBIGUS_QWEN4_LAYERS` | Qwen4 (CPU and Vulkan): run only the first N layers (diagnostic, to compare hidden states with `ROBIGUS_QWEN4_TOP=1`). |
+| `ROBIGUS_QWEN4_MTP` | Qwen4 on Vulkan: the MTP head from `mtp-<model>.gguf` (carried inside the model file, else next to it as `mtp-` plus the model's file name, which for a split model is its first part; or `ROBIGUS_MTP_FROM`, which wins) drives self-speculative decoding, on by default when the file exists; `0` turns it off. `ROBIGUS_MTP_DRAFTS` (1-3, default 2 for Qwen4, adaptive with a 0.65 second-draft EMA threshold so low-acceptance prose backs off to 1 draft) sets the max drafts per step: with the updated head Unsloth published on 2026-12-07 (built into its UD-IQ4_XS file) and the default VRAM budget on a 12 GB card, adaptive 1-vs-2 drafting reaches 79-84 tok/s on prose/code and 109 tok/s on counting while matching 1 draft on low-acceptance story text (72.6 vs 72.5 tok/s); with expert VRAM pinned to 3000 or 1500 MB, `ROBIGUS_MTP_DRAFTS=1` stays ahead. `ROBIGUS_QWEN4_MTP_CACHE` is the head's VRAM expert cache (default 48 experts). Costs about 0.7 GiB of VRAM (fewer expert-cache slots). Measured against plain decoding: +12-20% on prose/code, up to +55% on predictable text. |
+| `ROBIGUS_QWEN4_PREFILL_SPLIT` | Qwen4 on Vulkan: prefill chunks submit their command buffer every this many layers (default 8) instead of once per chunk. A whole chunk in one submission can run past the kernel's GPU hang timeout (amdgpu: 2 s by default) on long prompts and mid-range cards; the split costs no measurable prefill speed. |
+| `ROBIGUS_QWEN4_SPLIT` | Qwen4 on Vulkan: decode-sized steps (1-4 tokens) submit the command buffer after this many layers (default 10; `0` = one submit at the end) and keep recording the rest, so the GPU starts while the CPU is still recording (about +4% decode). Their small inputs are recorded into the command buffer instead of separate upload submits. |
+| `ROBIGUS_VK_SPLIT` | Vulkan decode (one token per step, every model except Qwen4, which has `ROBIGUS_QWEN4_SPLIT`): submit the command buffer after this layer and keep recording the rest, so the GPU starts while the CPU is still recording. Default 4 for models of at least 8 layers (+4-9% decode on 1.7B-4B dense models, +5% on Gemma 4 E2B / E4B); `0` = one submit at the end. |
+| `ROBIGUS_QWEN4_DEFER` | Qwen4 on Vulkan: `0` puts a barrier after every dispatch instead of only where the recording needs one (the default lets independent work in a phase overlap: about +4-6% decode). For debugging suspected races. |
+| `ROBIGUS_QWEN4_NOBATCH` | Qwen4 on Vulkan: prefill one token at a time (diagnostic; the batched path is about 10x faster and agrees to within kernel noise). `ROBIGUS_QWEN4_TOP=1` prints the top-6 log-probabilities after each prefill. |
+| `ROBIGUS_VISION_CPU` | Force the CPU vision encoder (diagnostic: much slower than the Vulkan one, which matches it to within about 2%). |
+| `ROBIGUS_QWEN4_DENSE` | Qwen4 on Vulkan: force dense attention even past ~2050 tokens (diagnostic; the model was trained with the sparse indexer, so this is less faithful). |
+| `ROBIGUS_NO_LINEAR_SNAP` | Qwen4 and Nemotron-H: do not snapshot the linear state before the final assistant turn (disables prefix reuse between chat turns). |
+| `ROBIGUS_LINEAR_SNAP_MIN=N` | Qwen4 and Nemotron-H: shortest prefix (tokens before the final turn) that gets that snapshot (default 256). Taking it splits the prefill, an extra pass over the weights (~0.15-0.2 s on a 12 GB card with host-resident experts) that only a later, longer turn pays back. |
+| `ROBIGUS_PARK_SEQS=N` | Qwen4: conversations kept in host memory (default 4, `0` off). A request that cannot continue the live sequence (an agent's title or summary call, another chat) first copies it (KV, indexer keys, DeltaNet state; ~90 MiB at 1.1K tokens, ~200 MiB at 7.8K) to host memory, and a later request that extends a parked conversation copies it back instead of evaluating its prompt again (ordinary memory, about 22 MiB per 1K tokens, that the system may page out): an 8K-token agent conversation with a side request between turns took 0.55 s per turn instead of 7 s, same output. Least recently used ones go first. |
+| `ROBIGUS_PARK_MIN=N` | Shortest sequence worth parking (default 256 tokens). |
+| `ROBIGUS_QWEN4_SLOT_PREFIX=1` | Qwen4 on Vulkan: opt into slot-path prefix reuse. A finished slot's evaluated token history and sequence state share the host/GTT LRU (`ROBIGUS_PARK_SEQS`) with solo entries. A later slot must extend that entire evaluated history by at least one token. A shared system prompt alone is not enough. A hit consumes the entry; in-flight slots do not share live state. Off by default. |
+| `ROBIGUS_SWA_POOL=0` | Vulkan and HIP: turn off the sliding-window KV ring pool for Gemma 3/4 (SWA layers then use the full paged pool). On by default; see `docs/DESIGN-swa-kv-pool.md`. |
+| `ROBIGUS_SWA_LEASES=N` | Number of SWA ring leases, i.e. concurrent sequences plus retained continuations (default 5). Disk KV cache is off for models using the pool. |
+| `ROBIGUS_HIP_TRACE_LAYERS=1` | Debug: no decode graph capture, per-layer hidden-state checksums. |
+
+### Profiling and debugging
+
+| Variable | Meaning |
+| :--- | :--- |
+| `ROBIGUS_VK_DELTANET_SG16=1` | Vulkan, for Intel Arc / Xe testing: the DeltaNet kernels (Qwen3.5/3.6/4 linear-attention layers) use 16-lane clusters and are pinned to 16-lane subgroups where the driver allows it. Robigus normally pins Intel to 32 lanes, and SIMD32 may run out of registers in these kernels on Xe. Untested on Intel; please report prefill/decode with and without it. Output is the same either way (checked on AMD, where it runs at the native width). |
+| `ROBIGUS_VK_COPY_QUEUE=0` | Vulkan: do not open the second (async compute) queue used for bulk copies alongside the main queue (`ROBIGUS_QWEN4_STAGE_OVERLAP`). Only opened on discrete GPUs (an integrated GPU would copy RAM to RAM). With it, every buffer is shared by both queue families. |
+| `ROBIGUS_COPYQ_GROUPS` | Vulkan copy queue: workgroups of the strided copy shader (default `3`, about 14 GB/s on an RX 6700 XT; `0` uses the driver's copy). At full PCIe speed (8+ workgroups or the driver copy, ~28 GB/s) the host reads slow the main queue's kernels about as much as the overlap saves. |
+| `ROBIGUS_GPU_PROFILE=1` | After `robigus run` / `robigus bench`, print GPU time per kernel (dispatches are serialized while profiling). `=grid` splits it per dispatch shape. |
+| `ROBIGUS_VK_PROF_RECORD=1` | Vulkan decode: every 64 tokens print the CPU time spent recording the command buffer versus submit + GPU + read-back, per token (with the split on, the first part is already running while recording continues). |
+| `ROBIGUS_MTP_PROFILE=1` | Print speculative decoding statistics and timings. |
+| `ROBIGUS_MTP_NOFILL=1` | Experiment: skip refilling the draft head's KV for accepted tokens. |
+| `ROBIGUS_VK_VALIDATION=1` | Enable the Vulkan validation layer (needs it installed). |
+
+### Tests and benchmarks
+
+`ROBIGUS_TEST_MODEL`, `ROBIGUS_HIP_TEST_MODEL` (model used by some ignored tests), `ROBIGUS_BENCH_SHAPE` /
+`ROBIGUS_BENCH_TYPES` (matmul micro-benchmark shape `k,m,batch` and formats), `ROBIGUS_TOK_MODEL` /
+`ROBIGUS_TOK_TEXT` (print token ids for comparisons with llama.cpp). See [DEVELOPMENT.md](DEVELOPMENT.md).
