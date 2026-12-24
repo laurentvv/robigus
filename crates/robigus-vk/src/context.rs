@@ -411,7 +411,7 @@ unsafe fn heap_budget(instance: &ash::Instance, pd: vk::PhysicalDevice, device_l
     (budget.heap_budget[i] > 0).then(|| (budget.heap_budget[i], budget.heap_usage[i]))
 }
 
-/// Free bytes of the largest device-local heap (see `heap_budget`), less what other programs hold (see `vram_usage`).
+/// Free bytes of the largest device-local heap (see `heap_budget`), corrected by what is really in use (see `vram_usage`).
 unsafe fn device_local_free(instance: &ash::Instance, pd: vk::PhysicalDevice) -> Option<u64> {
     let (budget, usage) = heap_budget(instance, pd, true)?;
     let mut id = vk::PhysicalDeviceIDProperties::default();
@@ -428,7 +428,7 @@ unsafe fn device_local_free(instance: &ash::Instance, pd: vk::PhysicalDevice) ->
         .filter(|h| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
         .map(|h| h.size)
         .sum();
-    Some(crate::vram_usage::free_with_others(budget.saturating_sub(usage), total, in_use))
+    Some(crate::vram_usage::free_vram(budget, usage, total, in_use))
 }
 
 unsafe fn props_are_discrete(instance: &ash::Instance, pd: vk::PhysicalDevice) -> bool {

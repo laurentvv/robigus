@@ -1,12 +1,20 @@
-//! VRAM in use by every program together, as Windows counts it.
+//! VRAM in use by every program and by the others, as Windows counts it.
 //!
 //! The driver's memory budget is what Windows would like to give this process: it stays near the whole card while another
-//! program (a Blender render) holds several GiB, and the allocations that rely on it are then refused.
+//! program (a Blender render) holds several GiB, and the allocations that rely on it are then refused. Once a model
+//! fills the card it is the other way round: Windows lowers it by several hundred MiB that nobody uses.
 
-/// Bytes of dedicated memory in use on the adapter `luid` (`VkPhysicalDeviceIDProperties::deviceLUID`), all processes
-/// included. `None` when Windows does not say.
+/// Dedicated memory in use on an adapter, in bytes.
+#[derive(Clone, Copy)]
+pub(crate) struct InUse {
+    pub all: u64,
+    /// `all` without this process.
+    pub others: u64,
+}
+
+/// Memory in use on the adapter `luid` (`VkPhysicalDeviceIDProperties::deviceLUID`), `None` when Windows does not say.
 #[cfg(windows)]
-pub(crate) fn dedicated_in_use(luid: [u8; 8]) -> Option<u64> {
+pub(crate) fn dedicated_in_use(luid: [u8; 8]) -> Option<InUse> {
     use std::sync::Mutex;
 
     #[repr(C)]
@@ -26,74 +34,108 @@ pub(crate) fn dedicated_in_use(luid: [u8; 8]) -> Option<u64> {
     const PDH_FMT_LARGE: u32 = 0x400;
     const PDH_MORE_DATA: u32 = 0x8000_07D2;
 
-    // The query stays open: opening it is the slow part.
-    static QUERY: Mutex<Option<Option<(isize, isize)>>> = Mutex::new(None);
-    let mut query = QUERY.lock().unwrap_or_else(|e| e.into_inner());
-    let (q, counter) = (*query.get_or_insert_with(|| {
-        let path: Vec<u16> = "\\GPU Adapter Memory(*)\\Dedicated Usage\0".encode_utf16().collect();
-        let (mut q, mut c) = (0isize, 0isize);
-        // SAFETY: valid out pointers and a NUL-terminated path; the handles are only used under the lock.
-        let ok = unsafe { PdhOpenQueryW(std::ptr::null(), 0, &mut q) == 0 && PdhAddEnglishCounterW(q, path.as_ptr(), 0, &mut c) == 0 };
-        ok.then_some((q, c))
-    }))?;
-    // Names look like `luid_0x00000000_0x000151B8_phys_0`.
-    let low = u32::from_le_bytes(luid[..4].try_into().ok()?);
-    let high = u32::from_le_bytes(luid[4..].try_into().ok()?);
-    let prefix = format!("luid_0x{high:08x}_0x{low:08x}_");
-    // SAFETY: the buffer is 8-byte aligned and as large as PDH asked for; the names it returns point into that buffer
-    // and end with a NUL.
-    unsafe {
-        if PdhCollectQueryData(q) != 0 {
-            return None;
-        }
+    /// Sum of the counter's instances whose name starts with `prefix`, `None` when there is none.
+    ///
+    /// # Safety
+    /// `counter` belongs to an open query that has been collected.
+    unsafe fn sum(counter: isize, prefix: &str) -> Result<Option<u64>, ()> {
         let (mut size, mut count) = (0u32, 0u32);
         if PdhGetFormattedCounterArrayW(counter, PDH_FMT_LARGE, &mut size, &mut count, std::ptr::null_mut()) != PDH_MORE_DATA {
-            return None;
+            return Err(());
         }
+        // 8-byte aligned and as large as PDH asked for; the names it returns point into the buffer and end with a NUL.
         let mut buf = vec![0u64; (size as usize).div_ceil(8)];
         let items = buf.as_mut_ptr().cast::<Item>();
         if PdhGetFormattedCounterArrayW(counter, PDH_FMT_LARGE, &mut size, &mut count, items) != 0 {
-            return None;
+            return Err(());
         }
         let mut used = None;
         for item in std::slice::from_raw_parts(items, count as usize) {
             let len = (0..).take_while(|&i| *item.name.add(i) != 0).count();
             let name = String::from_utf16_lossy(std::slice::from_raw_parts(item.name, len)).to_ascii_lowercase();
-            if item.status <= 1 && name.starts_with(&prefix) {
+            if item.status <= 1 && name.starts_with(prefix) {
                 used = Some(used.unwrap_or(0) + item.large.max(0) as u64);
             }
         }
-        used
+        Ok(used)
+    }
+
+    // The query stays open: opening it is the slow part. One query, so that both counters are read at the same moment.
+    static QUERY: Mutex<Option<Option<(isize, isize, isize)>>> = Mutex::new(None);
+    let mut query = QUERY.lock().unwrap_or_else(|e| e.into_inner());
+    let (q, adapter, process) = (*query.get_or_insert_with(|| {
+        let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        let (all, each) = (
+            wide("\\GPU Adapter Memory(*)\\Dedicated Usage"),
+            wide("\\GPU Process Memory(*)\\Dedicated Usage"),
+        );
+        let (mut q, mut a, mut p) = (0isize, 0isize, 0isize);
+        // SAFETY: valid out pointers and NUL-terminated paths; the handles are only used under the lock.
+        let ok = unsafe {
+            PdhOpenQueryW(std::ptr::null(), 0, &mut q) == 0
+                && PdhAddEnglishCounterW(q, all.as_ptr(), 0, &mut a) == 0
+                && PdhAddEnglishCounterW(q, each.as_ptr(), 0, &mut p) == 0
+        };
+        ok.then_some((q, a, p))
+    }))?;
+    // Names look like `luid_0x00000000_0x000151B8_phys_0`, with `pid_1234_` in front for a process.
+    let low = u32::from_le_bytes(luid[..4].try_into().ok()?);
+    let high = u32::from_le_bytes(luid[4..].try_into().ok()?);
+    let luid = format!("luid_0x{high:08x}_0x{low:08x}_");
+    // SAFETY: the query is open and its counters were added to it.
+    unsafe {
+        if PdhCollectQueryData(q) != 0 {
+            return None;
+        }
+        let all = sum(adapter, &luid).ok()??;
+        // No instance yet: this process holds nothing.
+        let own = sum(process, &format!("pid_{}_{luid}", std::process::id())).ok()?.unwrap_or(0);
+        Some(InUse {
+            all,
+            others: all.saturating_sub(own),
+        })
     }
 }
 
 #[cfg(not(windows))]
-pub(crate) fn dedicated_in_use(_luid: [u8; 8]) -> Option<u64> {
+pub(crate) fn dedicated_in_use(_luid: [u8; 8]) -> Option<InUse> {
     None
 }
 
-/// Free VRAM from the driver's figure `budget_free` and what all programs use out of `total`.
+/// Free VRAM out of `total`, from the driver's `budget` and `usage` for this process and what Windows says is in use.
 ///
-/// The desktop's own memory (about 1 GiB, which Windows moves out when a program needs it) is already taken off the
-/// budget: 512 MiB of it are not taken off twice, so an idle PC keeps the driver's figure.
-pub(crate) fn free_with_others(budget_free: u64, total: u64, in_use: Option<u64>) -> u64 {
-    match in_use {
-        Some(used) => budget_free.min(total.saturating_sub(used).saturating_add(512 << 20)),
-        None => budget_free,
-    }
+/// - At most what the other programs leave, the desktop included: Windows does not always move its memory out in time, and
+///   the allocations that count on it are then refused.
+/// - At least what nobody uses, whatever the budget has become.
+pub(crate) fn free_vram(budget: u64, usage: u64, total: u64, in_use: Option<InUse>) -> u64 {
+    let Some(InUse { all, others }) = in_use else {
+        return budget.saturating_sub(usage);
+    };
+    let share = budget.min(total.saturating_sub(others));
+    share.saturating_sub(usage).max(total.saturating_sub(all))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::free_with_others;
+    use super::{free_vram, InUse};
 
     #[test]
-    fn another_program_on_the_gpu_lowers_the_free_vram() {
-        const MIB: u64 = 1 << 20;
-        // Idle desktop: the driver's figure. Blender with 4.2 GiB: what is really left, not the 13.4 GiB of the driver.
-        assert_eq!(free_with_others(15223 * MIB, 16368 * MIB, Some(1450 * MIB)), 15223 * MIB);
-        assert_eq!(free_with_others(13430 * MIB, 16368 * MIB, Some(5680 * MIB)), 11200 * MIB);
-        assert_eq!(free_with_others(13430 * MIB, 16368 * MIB, None), 13430 * MIB);
-        assert_eq!(free_with_others(1000 * MIB, 16368 * MIB, Some(20000 * MIB)), 512 * MIB);
+    fn free_vram_follows_the_other_programs_and_what_is_unused() {
+        let free = |budget: u64, usage: u64, in_use: Option<(u64, u64)>| {
+            let in_use = in_use.map(|(all, others)| InUse {
+                all: all << 20,
+                others: others << 20,
+            });
+            free_vram(budget << 20, usage << 20, 16368 << 20, in_use) >> 20
+        };
+        // Desktop only: what it leaves, a little less than the driver's figure.
+        assert_eq!(free(15326, 0, Some((1243, 1243))), 15125);
+        // A model of ours fills the card and Windows has lowered the budget: what is unused stays free.
+        assert_eq!(free(14569, 14528, Some((15919, 1276))), 449);
+        // Blender with 4.2 GiB: what is really left, not what the driver would like to give.
+        assert_eq!(free(13430, 0, Some((5680, 5680))), 10688);
+        // Without Windows' figures, and with a full card.
+        assert_eq!(free(13430, 1000, None), 12430);
+        assert_eq!(free(1000, 1000, Some((20000, 19000))), 0);
     }
 }

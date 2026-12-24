@@ -842,6 +842,14 @@ impl PlanInputs {
         (place, cached_plan)
     }
 
+    /// The next budget to try when the cached plan for `vram_budget` did not fit in VRAM: 512 MiB less, `None` when that
+    /// leaves no useful cache.
+    fn smaller_cached_budget(&self, vram_budget: u64) -> Option<u64> {
+        self.plan(vram_budget).1?;
+        let smaller = vram_budget.checked_sub(512 << 20)?;
+        self.plan(smaller).1.map(|_| smaller)
+    }
+
     /// VRAM (bytes) short of the smallest useful expert cache, when the plan for `vram_budget` streams host experts
     /// without one or puts layers on the CPU; `None` when the plan has neither.
     fn cache_shortfall(&self, vram_budget: u64) -> Option<u64> {
@@ -922,8 +930,30 @@ fn mtp_memory(m: &GgufFile, max_ctx: usize) -> (u64, u64) {
     (dense + kv + 48 * slice + (128 << 20), exps)
 }
 
+/// VRAM left out of the expert budget by each load attempt. Windows can take back memory it reported free while the
+/// model loads (the desktop, a video, another program): the next attempt then keeps fewer experts in VRAM.
+const LOAD_SPARE: [u64; 3] = [0, 1 << 30, 2 << 30];
+
+fn is_out_of_memory(e: &EngineError) -> bool {
+    let s = e.to_string();
+    s.contains("OUT_OF_DEVICE_MEMORY") || s.contains("OUT_OF_HOST_MEMORY")
+}
+
 impl Qwen4VkExec {
     pub fn new(g: Arc<GgufFile>, max_ctx: usize) -> Result<Self, EngineError> {
+        let mut spares = LOAD_SPARE.into_iter().peekable();
+        loop {
+            let spare = spares.next().unwrap_or(0);
+            match Self::with_spare(Arc::clone(&g), max_ctx, spare) {
+                Err(e) if is_out_of_memory(&e) && spares.peek().is_some() => {
+                    eprintln!("robigus: qwen4exp ran out of memory while loading ({e}); retrying with fewer experts in VRAM");
+                }
+                r => return r,
+            }
+        }
+    }
+
+    fn with_spare(g: Arc<GgufFile>, max_ctx: usize, spare: u64) -> Result<Self, EngineError> {
         let ctx = VkContext::new().map_err(be)?;
         let cpu = Qwen4Exec::new(Arc::clone(&g), max_ctx)?;
         let (n, hc, n_head, n_kv, hd, _n_rot) = cpu.dims();
@@ -1025,7 +1055,7 @@ impl Qwen4VkExec {
             _ => 0,
         };
         // Near max context the budget can be smaller than the set: then there is none and the experts keep what is left.
-        let raw: Arc<dyn Fn(usize) -> u64 + Send + Sync> = Arc::from(budget_for);
+        let raw: Arc<dyn Fn(usize) -> u64 + Send + Sync> = Arc::new(move |c| budget_for(c).saturating_sub(spare));
         type Room = Box<dyn Fn(usize) -> bool + Send + Sync>;
         let (budget_for, stage2_room): (Box<dyn Fn(usize) -> u64 + Send + Sync>, Room) = match (&plan, stage2_bytes) {
             (Some(p), s2) if s2 > 0 => {
@@ -1640,7 +1670,9 @@ impl Qwen4VkExec {
             }
         }
         // First try the planned budget (experts resident when it fits). If the physical
-        // allocations do not fit, retry with a partial-resident plan: cache_off forces
+        // allocations do not fit, retry with smaller expert caches (512 MiB less each time):
+        // without them decoding is about three times slower. When the smallest useful cache
+        // does not fit either, retry with a partial-resident plan: cache_off forces
         // first-fit placement (layers resident in order until the budget is spent, the
         // rest host-streamed without cache), which frees VRAM a layer at a time while
         // keeping almost every layer resident - instead of the cached plan's cliff to
@@ -1669,7 +1701,7 @@ impl Qwen4VkExec {
             match resized {
                 Ok(()) => break Ok(()),
                 Err(e) => {
-                    if attempt >= 7 {
+                    if attempt >= 12 {
                         break Err(e);
                     }
                     attempt += 1;
@@ -1680,7 +1712,10 @@ impl Qwen4VkExec {
                             "robigus: grow to {new_cap} tokens did not fit (attempt {attempt}: {e}); retrying same expert budget {} MiB",
                             budget >> 20
                         );
-                    } else if attempt == 2 && !saved_cache_off {
+                    } else if let Some(smaller) = self.gs.pi.smaller_cached_budget(budget) {
+                        budget = smaller;
+                        eprintln!("robigus: grow to {new_cap} tokens did not fit (attempt {attempt}: {e}); retrying with smaller expert caches, budget {} MiB", budget >> 20);
+                    } else if !self.gs.pi.cache_off {
                         self.gs.pi.cache_off = true;
                         budget = budget.min(total_experts.saturating_sub(256 << 20));
                         eprintln!("robigus: grow to {new_cap} tokens did not fit (attempt {attempt}: {e}); retrying partial-resident with expert budget {} MiB (cache_off={})", budget >> 20, self.gs.pi.cache_off);
@@ -4391,6 +4426,22 @@ mod tests {
         let (place, slots) = pi.plan(8413 * MIB);
         assert!(!place.contains(&Place::Cpu));
         assert!(slots.is_some_and(|s| s >= pi.min_slots), "{slots:?}");
+    }
+
+    #[test]
+    fn a_failed_growth_shrinks_the_caches_before_dropping_them() {
+        let mut pi = PlanInputs::new(qwen4_35b_layers(), 256, 13052 * MIB);
+        (pi.min_slots, pi.cache_off) = (12, false);
+        let (mut budget, mut slots) = (8611 * MIB, pi.plan(8611 * MIB).1.unwrap());
+        let mut steps = 0;
+        while let Some(b) = pi.smaller_cached_budget(budget) {
+            let s = pi.plan(b).1.unwrap();
+            assert!(b + 512 * MIB == budget && s < slots && s >= pi.min_slots, "{b} {s}");
+            (budget, slots, steps) = (b, s, steps + 1);
+        }
+        assert!(steps >= 2, "{steps}");
+        pi.cache_off = true;
+        assert_eq!(pi.smaller_cached_budget(8611 * MIB), None);
     }
 
     #[test]

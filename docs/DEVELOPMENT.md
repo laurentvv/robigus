@@ -4,7 +4,7 @@
 
 - **Rust**, stable.
 - **Vulkan 1.4** loader and driver with `shaderInt8`, `storageBuffer8BitAccess`, `shaderFloat16`
-  and integer dot products. Developed on Mesa RADV (RDNA 2); other drivers are untested.
+  and integer dot products. Developed on Windows with the AMD driver (RDNA 2), earlier on Mesa RADV; other drivers are untested.
 - **Shader compiler**: `glslc` (shaderc) or `glslangValidator`; `build.rs` compiles all kernels to
   SPIR-V in parallel.
 - *Optional* — HIP backend: the ROCm runtime and HIPRTC (`libamdhip64.so`, `libhiprtc.so` in the

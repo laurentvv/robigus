@@ -395,12 +395,16 @@ impl ModelConfig {
                     .filter(|&v| v > 0.0)
                     .unwrap_or(1.0);
                 let get_mscale = |s: f32, m: f32| if s <= 1.0 { 1.0 } else { 0.1 * m * s.ln() + 1.0 };
-                let yarn_mscale = attn_factor
-                    * if log_mul != 0.0 {
-                        get_mscale(factor, 1.0) / get_mscale(factor, log_mul)
-                    } else {
-                        get_mscale(factor, 1.0)
-                    };
+                let yarn_mscale = if arch == "olmo2" && attn_factor != 1.0 {
+                    attn_factor // Olmo 3: the file gives the whole magnitude, not a multiplier of the default one.
+                } else {
+                    attn_factor
+                        * if log_mul != 0.0 {
+                            get_mscale(factor, 1.0) / get_mscale(factor, log_mul)
+                        } else {
+                            get_mscale(factor, 1.0)
+                        }
+                };
                 let corr_dim =
                     |rot: f32| (n_rot_y as f32) * (n_ctx_orig / (rot * 2.0 * std::f32::consts::PI)).ln() / (2.0 * rope_base_main.ln());
                 let low = corr_dim(beta_fast).floor().max(0.0);
@@ -617,8 +621,12 @@ impl ModelConfig {
                     is_hybrid = true;
                 }
                 n_head_kv_max = kv_scalar;
+                // Olmo 3 (arch `olmo2` with a sliding window): 3 sliding-window layers with plain RoPE, then a full one
+                // with YaRN.
+                let olmo3 = arch == "olmo2" && swa_win > 0;
                 for i in 0..n_layer {
                     let phys = i % n_layer_phys.max(1);
+                    let olmo3_swa = olmo3 && swa_pat.and_then(|a| a.get(i)).map_or(i % 4 < 3, |&v| v != 0);
                     layer_kinds.push(LayerKind::FullAttn {
                         n_head_kv: kv_scalar,
                         head_dim,
@@ -628,9 +636,9 @@ impl ModelConfig {
                         gated_q: false,
                         qk_norm: g.tensor(&format!("blk.{phys}.attn_q_norm.weight")).is_some(),
                         kv_layer_idx: i,
-                        sliding_window: swa_win,
-                        rope_base: rope_base_main,
-                        use_rope_factors: (spec.use_rope_factors || rope_yarn_factors.is_some()) && has_rope_factors,
+                        sliding_window: if olmo3 && !olmo3_swa { 0 } else { swa_win },
+                        rope_base: if olmo3_swa { rope_base_swa } else { rope_base_main },
+                        use_rope_factors: !olmo3_swa && (spec.use_rope_factors || rope_yarn_factors.is_some()) && has_rope_factors,
                         head_gate: false,
                         attn_gate: spec.attn_gate == AttnGateStyle::ElemProj && g.tensor(&format!("blk.{phys}.attn_gate.weight")).is_some(),
                     });

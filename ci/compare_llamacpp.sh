@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# End-to-end comparison with llama.cpp on the same GGUF files (see docs/COMPARISON.md).
+# End-to-end comparison with llama.cpp on the same GGUF files (see docs/BENCHMARKS.md).
 #   LLAMA_BENCH=/path/to/llama-bench ci/compare_llamacpp.sh <robigus-model-filter> <gguf-file> [prompt-tokens]
 # Runs llama-bench (3 repetitions, all layers on the GPU) and three `robigus bench` runs with
 # speculative decoding off, so decode speed is comparable. One model per invocation: do not run

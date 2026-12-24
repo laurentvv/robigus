@@ -13,39 +13,144 @@
 own Vulkan compute shaders, including Mixture-of-Experts models larger than the card's memory, and serves OpenAI- and
 Anthropic-compatible APIs.
 
-It is built to get the most out of a single Windows desktop with a 16 GB Radeon: very long prompts, models bigger than the
+It is tuned for one kind of machine: a Windows desktop with a 16 GB Radeon, very long prompts, models bigger than the
 card, and frequent model switches.
 
 *Why the name? Robigus is the Roman god of wheat rust, and the Rust language is named after rust fungi.*
 
-## What sets it apart
+## Speed compared with llama.cpp
 
-- **Long prompts on Windows.** The n-gram embedding rows of a whole Qwen4 prompt block are read ahead in one request
-  and decoded in parallel, instead of token by token.
-- **Memory budgets that match Windows.** The expert budget follows the driver's locked-memory limit and the RAM that is
-  really free. Free VRAM also takes other programs into account, which the per-process budget Windows reports does not
-  (new, covered by a unit test only so far).
-- **131,072 tokens by default for Qwen4**, with a KV cache that grows on demand.
-- **llama.cpp router presets.** A file written for `llama-server --models-preset` can be passed to `robigusd --presets`.
-- **llama-server endpoints:** `/props`, `/tokenize` and `/apply-template`.
-- **Vulkan 1.4** as the baseline, for the API and the shaders.
+Same PC, same GGUF files, same requests, same settings file for both servers. Core i7-13700KF, 32 GB DDR5-6000,
+Radeon RX 6950 XT 16 GB, Windows 11, Vulkan backend on both sides.
 
-## Measured on the target PC
+**Versions tested:** Robigus 0.14.0 against llama.cpp 1.2.0-dev, build 13525, commit `a902b6a89` (`llama-server`, Vulkan build for Windows).
 
-Core i7-13700KF, 32 GB DDR5-6000, Radeon RX 6950 XT 16 GB, Windows 11. Model: Qwen4-35B-A3B, IQ4_XS, about 35 GB on disk,
-so more than twice the VRAM.
+### A 33 GiB model on a 16 GB card
 
-| Engine | Prompt | Prefill (tok/s) | Decode (tok/s) |
-| :--- | ---: | ---: | ---: |
-| **Robigus** | 80.7K tokens | **1465** | **55.8** |
-| llama.cpp (Vulkan), best decode of the settings tried | 47.8K tokens | 495 | 36 |
-| llama.cpp (Vulkan), same decode, shorter prompt | 22.6K tokens | 584 | 36 |
+Qwen4-35B-A3B (IQ4_XS) with a 131,072-token context:
 
-Read this as an order of magnitude, not a benchmark: each line is a single run, and the prompts differ in length
-(Robigus had the longer one).
+| Prompt | Prefill: Robigus | Prefill: llama.cpp | Decode: Robigus | Decode: llama.cpp | First token: Robigus | First token: llama.cpp |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2,091 tokens | 954 tok/s | 590 tok/s | 68 tok/s | 40 tok/s | 2 s | 4 s |
+| 37,929 tokens | 837 tok/s | 596 tok/s | 66 tok/s | 38 tok/s | 45 s | 64 s |
+| 116,948 tokens | 1,093 tok/s | 474 tok/s | 21 tok/s | 39 tok/s | 107 s | 247 s |
 
-Older results on other hardware (RX 6700 XT 12 GB, Linux) are in
-[docs/BENCHMARKS.md](docs/BENCHMARKS.md) and [docs/COMPARISON.md](docs/COMPARISON.md).
+At 117,000 tokens this run wrote at only 21 tokens per second, slower than llama.cpp: video memory ran
+short when the context grew, and Robigus dropped its expert cache. Two earlier runs at 102,000 to 117,000 tokens, on
+builds from the day before, wrote at 52 and 57. The published code now shrinks the cache in steps instead;
+that change has unit tests but has not been run on the GPU yet.
+
+### Every tested model
+
+A prompt of about 2,000 to 2,700 tokens, then a short answer. Speeds are in tokens per second, on the second request, when
+both engines are warm. A ratio above 1 means Robigus is faster.
+
+| Model | Prefill: Robigus | Prefill: llama.cpp | Ratio | Decode: Robigus | Decode: llama.cpp | Ratio |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen4-35B-A3B | 1,128 | 658 | 1.71x | 77 | 29 | 2.66x |
+| Gemma 4 12B | 750 | 441 | 1.70x | 46 | 36 | 1.27x |
+| Ministral 3 8B | 1,292 | 534 | 2.42x | 75 | 64 | 1.16x |
+| SmolSwarm 9B | 1,352 | 1,010 | 1.34x | 74 | 71 | 1.05x |
+| Granite 4.2 8B | 1,178 | 501 | 2.35x | 69 | 69 | 1.00x |
+| Gemma 4 E4B | 1,802 | 1,989 | 0.91x | 84 | 78 | 1.08x |
+| Qwen3-VL 8B | 1,227 | 456 | 2.69x | 44 | 39 | 1.13x |
+| MolmoWeb2 27B | 433 | 251 | 1.73x | 31 | 11 | 2.76x |
+| Luciole 8B | 1,407 | 1,087 | 1.29x | 84 | 82 | 1.02x |
+| LFM3 1.7B | 6,410 | 3,593 | 1.78x | 195 | 159 | 1.23x |
+| LFM3-VL 2B | 6,448 | 3,585 | 1.80x | 195 | 154 | 1.27x |
+| Nemotron 3 Nano 4B | 2,941 | 1,850 | 1.59x | 161 | 126 | 1.27x |
+| Olmo 3 7B | 1,461 | 591 | 2.47x | 72 | 75 | 0.96x |
+| Phi-4 mini | 2,687 | 1,005 | 2.67x | 124 | 116 | 1.06x |
+| Mistral Nemo 12B | 966 | 418 | 2.31x | 54 | 54 | 0.99x |
+
+Once both engines are warm, on these 15 models, Robigus reads prompts 0.91x (Gemma 4 E4B) to 2.69x (Qwen3-VL 8B) as fast as llama.cpp, and writes 0.96x (Olmo 3 7B) to 2.76x (MolmoWeb2 27B) as fast.
+
+Method, versions, settings and limits: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
+## Tested models
+
+These models were loaded one after the other by a single server on the PC above, and each one had to find a code hidden
+in its prompt, twice. **All 15 passed.**
+
+| Model | File | Size | Architecture | Context used | Image input |
+| :--- | :--- | ---: | :--- | ---: | :---: |
+| Qwen4-35B-A3B | IQ4_XS | 33.0 GiB | `qwen4exp` | 131,072 |  |
+| Gemma 4 12B | Q4_K_M | 6.6 GiB | `gemma4` | 114,688 |  |
+| Ministral 3 8B | Q4_K_M | 4.8 GiB | `mistral3` | 114,688 |  |
+| SmolSwarm 9B | Q4_K_M | 5.3 GiB | `qwen35` | 114,688 |  |
+| Granite 4.2 8B | Q4_K_M | 5.0 GiB | `granite` | 65,536 |  |
+| Gemma 4 E4B | Q4_K_M | 4.6 GiB | `gemma4` | 114,688 |  |
+| Qwen3-VL 8B | Q4_K_M | 4.7 GiB | `qwen3vl` | 114,688 | yes, small images |
+| MolmoWeb2 27B | IQ4_XS | 14.1 GiB | `qwen35` | 16,384 | unreliable |
+| Luciole 8B | Q4_K_M | 4.6 GiB | `nemotron_h` | 32,768 |  |
+| LFM3 1.7B | Q8_0 | 1.7 GiB | `lfm3` | 32,768 |  |
+| LFM3-VL 2B | Q8_0 | 1.7 GiB | `lfm3` | 32,768 | yes |
+| Nemotron 3 Nano 4B | Q4_K_M | 2.6 GiB | `nemotron_h` | 8,192 |  |
+| Olmo 3 7B | Q4_K_M | 4.2 GiB | `olmo2` | 8,192 |  |
+| Phi-4 mini | Q4_K_M | 2.3 GiB | `phi3` | 8,192 |  |
+| Mistral Nemo 12B | Q4_K_M | 7.0 GiB | `llama` | 8,192 |  |
+
+Image input, in the latest try:
+
+- **LFM3-VL 2B** read the text, named the shapes and colours, and found a row in a 1920 x 1080 table.
+- **Qwen3-VL 8B** read the text and named the shapes, but ran out of video memory on the 1920 x 1080 table.
+- **MolmoWeb2 27B** ran out of video memory on the first image request and answered the second. It had read the same
+  text correctly the day before.
+
+## Integrated architectures
+
+Robigus has native code for the architectures below. Those without a "tested" mark have not been run on this PC with the
+current version, so treat them as unverified.
+
+| Architecture | Models | Tested here |
+| :--- | :--- | :---: |
+| `qwen4exp` | Qwen4-35B-A3B (MoE, image input, built-in MTP drafting) | yes |
+| `qwen35` | Qwen3.5 and Qwen3.8 dense models, SmolSwarm, MolmoWeb2, Ornith, Ternary-Bonsai | yes |
+| `qwen35moe` | Qwen3.5-35B-A3B, Qwen3.5-122B-A10B | |
+| `qwen3vl` | Qwen3-VL 2B / 4B / 8B (image input), Qwen3-ASR (speech to text) | yes (8B) |
+| `qwen3moe` | Qwen3-30B-A3B | |
+| `llama`, `qwen2`, `qwen3` | Llama, Mistral Nemo, MiniCPM5, Qwen2, Qwen3 dense | yes (Mistral Nemo) |
+| `mistral3` | Ministral 3 (3B / 8B / 14B), Mistral Small 3.1 / 3.2, Devstral | yes (8B) |
+| `gemma4` | Gemma 4 E2B, E4B, 12B, 26B-A4B (MoE), 31B; image input, audio on E2B / E4B / 12B | yes (E4B, 12B; text) |
+| `gemma3` | Gemma 3 1B / 4B / 27B | |
+| `gemma2` | Gemma 2 2B / 9B (27B is refused) | |
+| `granite` | Granite 4.2 8B (dense) | yes |
+| `nemotron_h` | Nemotron 3 Nano 4B, Luciole 8B (hybrid Mamba-2) | yes |
+| `nemotron_h_moe` | Nemotron 3 Nano 30B-A3B, Cascade-3 30B-A3B, Nemotron 3.5 Bolt 74B-A9B | |
+| `olmo2` | OLMo 2, Olmo 3 7B | yes (Olmo 3) |
+| `phi3` | Phi-3, Phi-3.5 mini, Phi-4-mini | yes (Phi-4-mini) |
+| `lfm2`, `lfm3` | LFM2.5-2.6B, LFM3-1.7B, LFM3-VL-2B (image input) | yes (LFM3) |
+| `glm4`, `glm4moe` | GLM-4 9B / 32B, GLM-4.5-Air, 4.5, 4.6, 4.7 | |
+| `gpt-oss` | gpt-oss-20B, gpt-oss-120B | |
+| `deepseek2` | DeepSeek-V2 / V2-Lite / V3 / R1, GLM-4.7-Flash, Kimi-K2 | |
+| `minicpm5_moe` | MiniCPM5-15B-A2.5B (one precision test currently fails on this PC) | |
+| `muse-glimmer` | Muse Glimmer 1.5 30B (image input, DFlash drafting) | |
+| `nemochonk` | NemoChonk-Nano-95B-A7B | |
+| `bienenelfe1` | Bienenelfe-Mini 12B | |
+| `nanbeige` | Nanbeige4.3-3B | |
+| `xing4_0` | Xing4.0-29B-A4B | |
+| `inkling2_loop` | Inkling-2-Mini 26.4B | |
+
+An architecture that is not in this list is refused with a clear message. It can still be served through a managed
+`llama-server` bridge.
+
+## Features
+
+- **Own GPU kernels.** 136 GLSL compute shaders driven through raw Vulkan; no CUDA, ROCm or llama.cpp needed. An x86-64
+  CPU backend serves as fallback.
+- **Models larger than the VRAM.** MoE experts are split between VRAM, host memory and CPU, from the memory that is
+  really free, after what other programs use. If Qwen4 still runs out of VRAM while loading, the load is retried with a smaller
+  expert cache.
+- **Long contexts.** 131,072 tokens by default for Qwen4, with a KV cache that grows on demand; 8-bit and 4-bit KV
+  cache; the prefix of a conversation is reused between turns.
+- **Speculative decoding.** Built-in MTP heads, DFlash drafters and prompt lookup.
+- **Quick model switches.** One model is resident at a time. Idle models are unloaded, and loaded again on the next
+  request.
+- **API server.** OpenAI chat, completions, embeddings and audio; Anthropic Messages; streaming, tool calling, JSON mode,
+  image, audio and document input, Prometheus metrics.
+- **Moving from llama-server.** Router preset files (`--models-preset`) work with `robigusd --presets`, and `/props`,
+  `/tokenize` and `/apply-template` are available.
+- **Web UI and terminal tools.** Chat, live GPU dashboard, Hugging Face downloads, `robigus chat`, `robigus top`.
 
 ## Quick start
 
@@ -61,117 +166,53 @@ cargo build --release
 The binaries are `target/release/robigus` (command line) and `target/release/robigusd` (server). For a binary meant only
 for your own PC, set `RUSTFLAGS="-C target-cpu=native"` and build with `--profile dist`.
 
-### First steps
-
-The examples call `robigus` from your PATH; use `./target/release/robigus` otherwise.
+The examples below call `robigus` from your PATH.
 
 ```bash
-# Get a model from Hugging Face into ~/models (owner/repo[:QUANT], default Q4_K_M;
-# a split GGUF, -00001-of-0000N, comes with all its parts)
+# Download a model into ~/models (owner/repo[:QUANT], default Q4_K_M)
 robigus pull unsloth/Qwen3-4B-GGUF
 
-# Chat in the terminal (starts a private robigusd if none is running;
-# /help lists commands, Ctrl+C stops a reply, a line ending in \ continues)
+# Chat in the terminal
 robigus chat Qwen3-4B
 
-# What does Robigus see?
-robigus hw
-robigus inspect --models-dir ~/models
-
-# Will it fit? VRAM/RAM split, KV cache and the context a load gets, without loading it
-# (--ctx N, --backend vk|hip|cpu, --vram GiB to plan for another card, --json)
+# Will a model fit? VRAM and RAM split, KV cache and context, without loading it
 robigus assess Qwen3-30B-A3B --ctx 32768
-
-# Generate from the command line (raw prompt, no chat template applied)
-robigus run --model ~/models/Qwen3.5-4B-Q4_K_M.gguf \
-  --prompt "The three laws of thermodynamics are" --max-tokens 96
 
 # Start the server
 robigusd --models-dir ~/models --port 8090
 ```
 
-Then point any OpenAI-compatible client at `http://127.0.0.1:8090/v1` or open the dashboard at
-`http://127.0.0.1:8090/ui`. `robigus connect` writes the settings for coding agents:
+Then point any OpenAI-compatible client at `http://127.0.0.1:8090/v1`, or open the dashboard at
+`http://127.0.0.1:8090/ui`.
+
+`robigus connect` writes the settings of a coding agent, and keeps a backup of the file it changes:
 
 ```bash
-robigus connect claude --model Qwen3.5-4B   # Claude Code, in ./.claude/settings.local.json (--global: ~/.claude)
-robigus connect opencode                    # OpenCode: adds an "robigus" provider with your models
-robigus connect pi                          # Pi: same, in ~/.pi/agent/models.json
-robigus connect claude --remove             # undo
+robigus connect claude --model Qwen3-4B   # Claude Code
+robigus connect opencode                  # OpenCode
+robigus connect pi                        # Pi
 ```
-
-It reads the models and context size from the running server (or your models folder), keeps
-everything else in the file, and saves a `.robigus-backup` copy before the first change. Use
-`--dry-run` to see the result first. Codex is not supported (it needs the Responses API).
-
-## Features
-
-- **Own GPU kernels.** More than 100 GLSL compute shaders driven through raw Vulkan (`ash`); no CUDA, ROCm or llama.cpp
-  needed. An x86-64 CPU backend serves as fallback.
-- **Models larger than the VRAM.** Experts are split automatically between VRAM, host memory and CPU.
-- **Speculative decoding.** Built-in MTP heads, DFlash drafters and prompt lookup, with unchanged greedy output.
-- **Long contexts.** 8-bit and 4-bit KV cache, prefix reuse between chat turns, context shifting.
-- **API server.** OpenAI chat, completions, embeddings and audio; Anthropic Messages; streaming, tool calling, JSON mode,
-  image, audio and document input, continuous batching, Prometheus metrics.
-- **Web UI and terminal tools.** Chat, live GPU dashboard, Hugging Face downloads, `robigus chat`, `robigus top`.
-- **Idle unloading.** Idle models are unloaded, and loaded again on the next request.
-
-## Supported models
-
-<details>
-<summary>All architectures, with example models. Speeds quoted here come from earlier versions, mostly on an RX 6700 XT 12 GB.</summary>
-
-| Architecture | Example models | Notes |
-| :--- | :--- | :--- |
-| `gemma4` | Gemma 4 E2B, E4B, 12B, 26B-A4B (MoE), 31B | local/global layers with 256/512-wide heads, shared KV layers, per-layer embeddings, logit soft-cap; image input with the model's `mmproj` (Vulkan and HIP), audio input on E2B / E4B / 12B; Vulkan, HIP and CPU |
-| `gemma3` | Gemma 3 1B / 4B / 27B (12B untested) | sliding-window + global layers, GeGLU, post-norms; image input on 4B+ with the model's `mmproj` (Vulkan and HIP) |
-| `qwen4exp` | Qwen4-35B-A3B (256 experts, 8 + 1 shared) | gated DeltaNet + gated attention, 4-stream hyper-connections, n-gram PLE embeddings; Vulkan (about 79-84 tok/s decode on UD-IQ4_XS, about 58 after an 11k-token prompt, up to 109 on predictable text (VRAM expert caches, GPU PLE, adaptive 1-2 draft MTP speculative decoding) and about 800-1050 tok/s prefill on a 12 GB card (0.5K-16K-token prompts), experts split between VRAM and host memory, prefix reuse between chat turns) and a CPU reference executor; sparse-attention indexer (exact for any context), `reasoning_effort` levels, image input (put the model's `mmproj-*.gguf` next to it), prefix reuse, native MTP head (`mtp-*.gguf` next to the model, on by default), concurrent requests decoded as one batch instead of queueing (4 chats at once: about 1.4x the throughput of running them one after another) |
-| `nemochonk` | Mistral 5 / NemoChonk-Nano-95B-A7B-Preview (512 experts, 10 + 1 shared) | Gated Delta Product (`r=3`) + no-RoPE MQA, 3-stream hyper-connections, Latent MoE (`768`-dim) with soft-capped `ReLU²`; automatic 3-tier VRAM + GTT + parallel CPU-mmap expert placement (runs 95B `IQ2_S` at ~39 tok/s decode / ~134 tok/s prefill in `robigus bench` on 12 GB RX 6700 XT + 32 GB RAM; slower until the page cache warms up); Vulkan and CPU reference |
-| `nemotron_h_moe` | NVIDIA Nemotron 3 Nano 30B-A3B (128 experts, 6 + 1 shared), Nemotron-Labs-Cascade-3-30B-A3B (same 52-layer hybrid MoE), Nemotron 3.5 Bolt 74B-A9B (latent MoE, up to 496 experts per layer, 9 + 1 shared) | hybrid Mamba2 + no-RoPE GQA + `ReLU²` MoE, one op per block, optional latent experts and NVFP4 projections with per-tensor scales; experts placed in VRAM, then host memory (GTT) with Bonus-Clock LRFU slots in VRAM, then the CPU; lossless Mamba-2 state rollback + multi-token verify unlocks prompt-lookup speculative decoding (`Cascade-3` refactor `74.2 → 85.1 tok/s`, peak `107.4 tok/s`). On 12 GB RX 6700 XT + 32 GB RAM, `robigus bench` 512 tokens: Nano Q4_K_M 664 tok/s prefill / 62-66 tok/s decode (~51 on generated text; llama.cpp `-ncmoe 13`: 288 / 25), Cascade-3 IQ4_XS 860 / 102 (~78-80 on generated text), Bolt 74B 24GB GGUF 423 / 37 (llama.cpp `-ncmoe 28`: 90 / 14); own chat template with `<think>` reasoning and XML tool calls; Vulkan and CPU reference. Dense `nemotron_h` uses the same executors but is untested |
-| `qwen3moe` | Qwen3-30B-A3B (128 experts, 8 used) | softmax router + routed experts; experts spill to host memory on small GPUs; Vulkan, HIP and CPU |
-| `phi3` | Phi-3 / Phi-3.5 mini | fused QKV and gate/up, LongRoPE |
-| `granite` | Granite 4.2 8B (dense) | attention multiplier folded into the RoPE magnitude; other scaling multipliers, partial RoPE and experts are refused at load; Vulkan and CPU |
-| `nemotron_h` | Nemotron 3 Nano 4B, Luciole 8B | hybrid Mamba2 + GQA without experts; Vulkan and CPU |
-| `olmo2` | OLMo 2 0425 1B (and larger) | no pre-norms, whole-vector QK-norm; Vulkan, HIP and CPU |
-| `gemma2` | Gemma 2 2B / 9B (27B not supported) | attention and final logit soft-caps, local/global alternation; Vulkan, HIP and CPU |
-| `llama`, `qwen2`, `qwen3` | MiniCPM5, Llama, Qwen2, Qwen3 (0.6B-32B dense) | dense GQA, QK-norm |
-| `lfm2`, `lfm3` | LFM2.5-2.6B, LFM3-1.7B, LFM3-VL-2B | short convolutions + attention; image input with the `mmproj` on LFM3-VL |
-| `qwen35` | Qwen3.5-4B, Qwen3.8-27B, Ornith, RVN, Ternary-Bonsai, MolmoWeb2-27B | Gated DeltaNet hybrid, NextN MTP; image input with the `mmproj` |
-| `qwen35moe` | Qwen3.5-35B-A3B, Qwen3.5-122B-A10B | Gated DeltaNet hybrid, softmax MoE + sigmoid-gated shared expert; Vulkan, HIP and CPU |
-| `glm4`, `glm4moe` | GLM-4-9B / 32B, GLM-4.5-Air / 4.5 / 4.6 / 4.7 | dense fused gate/up + post-norms (`glm4`), sigmoid MoE with selection bias + shared experts (`glm4moe`); Vulkan, HIP and CPU |
-| `mistral3` | Ministral 3 (3B / 8B / 14B), Mistral Small 3.1 / 3.2, Devstral | dense/MoE GQA, sliding-window attention, native YaRN RoPE scaling; Vulkan, HIP and CPU |
-| `minicpm5_moe` | MiniCPM5-15B-A2.5B (160 experts, 16 + 1 shared) | leading dense layer, gated GQA, sigmoid router with selection bias + shared expert, native XML tool calling; Vulkan, HIP and CPU |
-| `bienenelfe1` | Bienenelfe-Mini (12B, 384 experts, 6 + 1 shared), Bienenelfe-1.1 (78B-A3.5B, untested) | 513-token sliding-window layers with RoPE + NoPE global layers, sandwich norms, QK-norm, sigmoid router with logit selection bias; Vulkan and CPU (HIP falls back to Vulkan) |
-| `muse-glimmer` | Meta Muse Glimmer 1.5 30B (`meta-models/Muse-Glimmer-1.5-30B-GGUF`) | dense; 2048-token sliding-window layers with RoPE + NoPE global layers (3:1), sandwich norms, QK-norm, sigmoid output gate, normalized input embeddings, logit soft-cap; `self` / `user` / tool messages for reasoning and `<atem:...>` tool calls; image input with the model's `mmproj`; native DFlash / DFlash-2 block-diffusion speculative drafter (`dflash-*.gguf` sibling next to the model, auto-placed in GTT when VRAM is full); Vulkan and CPU. On a 12 GB card the 14.6 GiB Q4_K keeps ~12 of 52 layers in host memory (~6.4 tok/s plain, ~16.6–30.6 tok/s with lossless DFlash-2) |
-| `nanbeige` | Nanbeige4.3-3B (22x2 looped layers) | looped dense GQA with inter-loop RMSNorm and per-logical-layer KV cache; Vulkan, HIP and CPU |
-| `gpt-oss` | OpenAI gpt-oss-20B / 120B (32 / 128 experts, 4 active) | native `MXFP4` MoE with clamped SwiGLU, alternating SWA(128) + full attention with per-head attention sinks, YaRN RoPE, Q/K/V/O/router/expert biases, native Harmony `<|channel|>` reasoning & tool-call parsing; Vulkan (20B Q4_K_M: 1194 tok/s prefill / 112 tok/s decode), HIP (808 / 105 tok/s) and CPU |
-| `deepseek2` | DeepSeek-V2 / V2-Lite / V3 / R1, GLM-4.7-Flash (30B-A3B), Kimi-K2 | Multi-head Latent Attention (MLA) with absorbed decode + generalized unabsorbed flash prefill (`192/128` and `256/256`: GLM-4.7-Flash 4K prefill 729 tok/s, `2.75×` vs absorbed), leading dense layers, softmax or sigmoid MoE with selection bias + shared expert, VRAM + GTT + Bonus-Clock LRFU expert cache (512/64: 789 tok/s prefill / 56 tok/s decode on 12 GB RX 6700 XT); Vulkan and CPU |
-| `xing4_0` | Xing4.0-29B-A4B | 64-expert MoE, MLA attention, hyper-connections |
-| `inkling2_loop` | Inkling-2-Mini (26.4B) | looped 128-expert MoE, NVFP4 |
-| `qwen3a` + `qwen3vl` | Qwen3-ASR-1.7B | speech to text (`/v1/audio/transcriptions`) |
-
-</details>
-
-Other architectures can be served through a managed `llama-server` bridge.
 
 ## Status and limits
 
 - Robigus is developed and tested on one PC. Other Vulkan 1.4 GPUs with `shaderFloat16`, `shaderInt8` and 8-bit storage
   may work, but they are not checked.
+- With the card almost full, image requests on Qwen3-VL 8B (large images) and MolmoWeb2 27B can fail for lack of video
+  memory. The published code now leaves more room for the desktop; this has not been run on the GPU yet.
 - One model is loaded at a time.
-- The HIP (ROCm) backend is Linux-only and is not tested on the target PC.
+- The HIP (ROCm) backend is for Linux and is not tested on this PC.
 - Power and temperature readings come from the Linux amdgpu driver and are not available on Windows.
 
 ## Documentation
 
 | Document | Contents |
 | :--- | :--- |
+| [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | Measurements against llama.cpp: method, settings, full results |
 | [docs/SERVER.md](docs/SERVER.md) | API endpoints, clients, tool calling, JSON mode, security, monitoring |
 | [docs/CONFIGURATION.md](docs/CONFIGURATION.md) | Command-line options, model presets, environment variables |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Crates, backends, KV cache, speculative decoding, batching |
 | [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) | Building, testing, GPU checks |
 | [docs/PERFORMANCE.md](docs/PERFORMANCE.md) | What was tried to go faster, what helped and what did not |
-| [docs/BENCHMARKS.md](docs/BENCHMARKS.md), [docs/COMPARISON.md](docs/COMPARISON.md) | Older measurements on an RX 6700 XT under Linux |
 
 ## License
 

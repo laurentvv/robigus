@@ -706,7 +706,8 @@ fn verify_vk_and_hip(tag: &str, g: &Arc<GgufFile>, cfg: &ModelConfig, cpu_ref: &
     }
 }
 
-fn build_olmo2(path: &std::path::Path) {
+/// `olmo3` adds what tells Olmo 3 apart: a sliding window on three layers of four, YaRN on the others.
+fn build_olmo2(path: &std::path::Path, olmo3: bool) {
     let mut r = Rng(0x0102030405060708);
     let mut mat = |name: String, dims: &[u64]| {
         let n: u64 = dims.iter().product();
@@ -742,7 +743,7 @@ fn build_olmo2(path: &std::path::Path) {
     }
     ts.push(norm("output_norm.weight".into(), E, 2.0));
     ts.push(mat("output.weight".into(), &[e, V as u64]));
-    let kvs = vec![
+    let mut kvs = vec![
         Kv::Str("general.architecture", "olmo2".into()),
         Kv::U32("olmo2.block_count", NL as u32),
         Kv::U32("olmo2.embedding_length", E as u32),
@@ -754,13 +755,26 @@ fn build_olmo2(path: &std::path::Path) {
         Kv::F32("olmo2.rope.freq_base", 10000.0),
         Kv::F32("olmo2.attention.layer_norm_rms_epsilon", 1e-6),
     ];
+    if olmo3 {
+        kvs.extend([
+            Kv::U32("olmo2.attention.sliding_window", 4),
+            Kv::Str("olmo2.rope.scaling.type", "yarn".into()),
+            Kv::F32("olmo2.rope.scaling.factor", 8.0),
+            Kv::F32("olmo2.rope.scaling.attn_factor", 1.2),
+            Kv::U32("olmo2.rope.scaling.original_context_length", 32),
+            Kv::Ints(
+                "olmo2.attention.sliding_window_pattern",
+                (0..NL).map(|l| (l % 2 == 0) as i32).collect(),
+            ),
+        ]);
+    }
     write_gguf(path, &kvs, &ts);
 }
 
 #[test]
 fn olmo2_cpu_vk_and_hip_match() {
     let path = std::env::temp_dir().join(format!("robigus-olmo2-synth-{}.gguf", std::process::id()));
-    build_olmo2(&path);
+    build_olmo2(&path, false);
     let g = Arc::new(GgufFile::open(&path).unwrap());
     let cfg = ModelConfig::from_gguf(&g).unwrap();
     assert!(!cfg.pre_norms && cfg.has_post_norms && cfg.spec().qk_norm_full_proj && cfg.spec().hip_supported);
@@ -774,6 +788,38 @@ fn olmo2_cpu_vk_and_hip_match() {
     assert!(err_cpu < 1e-5, "olmo2 CPU batched != per-token (err={err_cpu})");
 
     verify_vk_and_hip("olmo2", &g, &cfg, &a, 0);
+    let _ = std::fs::remove_file(&path);
+}
+
+/// Olmo 3: sliding-window layers use plain RoPE, full layers YaRN with the magnitude the file gives.
+#[test]
+fn olmo3_mixes_sliding_and_yarn_layers() {
+    use robigus_engine::config::LayerKind;
+    let path = std::env::temp_dir().join(format!("robigus-olmo3-synth-{}.gguf", std::process::id()));
+    build_olmo2(&path, true);
+    let g = Arc::new(GgufFile::open(&path).unwrap());
+    let cfg = ModelConfig::from_gguf(&g).unwrap();
+    for (l, k) in cfg.layer_kinds.iter().enumerate() {
+        let LayerKind::FullAttn {
+            sliding_window,
+            use_rope_factors,
+            ..
+        } = k
+        else {
+            panic!("layer {l} is not an attention layer")
+        };
+        let swa = l % 2 == 0;
+        assert_eq!((*sliding_window, *use_rope_factors), (if swa { 4 } else { 0 }, !swa), "layer {l}");
+    }
+    assert_eq!(cfg.rope_mscale, 1.2);
+
+    let mut cpu_pt = CpuExec::new(g.clone(), cfg.clone(), 4).unwrap();
+    let mut cpu_bt = CpuExec::new(g.clone(), cfg.clone(), 4).unwrap();
+    let a = logits_per_token(&mut cpu_pt);
+    let b = logits_batched(&mut cpu_bt);
+    let err_cpu = a.iter().zip(&b).fold(0f32, |m, (x, y)| m.max((x - y).abs()));
+    assert!(err_cpu < 1e-5, "olmo3 CPU batched != per-token (err={err_cpu})");
+    verify_vk_and_hip("olmo3", &g, &cfg, &a, 0);
     let _ = std::fs::remove_file(&path);
 }
 

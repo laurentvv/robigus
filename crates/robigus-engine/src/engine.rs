@@ -4194,8 +4194,9 @@ pub(crate) fn plan_memory(
     // to 2048 (KV capped at a quarter of free VRAM).
     let mut spills = false;
     if matches!(backend, BackendKind::Vulkan) && generic && cfg.moe.is_none() {
-        // Only for weights that spill anyway (with `VkExec`'s 1 GiB reserve): a model that fits keeps its clamp.
-        if let Some(free) = free_vram.filter(|&f| weight_bytes + (1 << 30) > f) {
+        // Only for weights that spill anyway (with `VkExec`'s 1 GiB reserve, and the image encoder's): a model that fits
+        // keeps its clamp.
+        if let Some(free) = free_vram.filter(|&f| weight_bytes + vision_vram_reserve(g) + (1 << 30) > f) {
             weight_bytes = weight_bytes.min(free - free / 4);
             spills = true;
         }
@@ -4340,7 +4341,10 @@ pub(crate) fn plan_memory(
                 }
             }
             let min_pages = max_ctx.div_ceil(PAGE_TOKENS) + 16;
-            n_pages = n_pages.min(fit_pages).max(min_pages);
+            // Pages past one full context only keep other conversations: they leave 1 GiB for the executor's buffers,
+            // which the margin of `vram_kv_budget` does not cover at a large context.
+            let spare = (1u64 << 30).div_ceil(page_bytes) as usize;
+            n_pages = n_pages.min(fit_pages.saturating_sub(spare)).max(min_pages);
         }
     }
     // A single Vulkan storage buffer cannot be addressed past 4 GiB: a larger KV pool silently reads
