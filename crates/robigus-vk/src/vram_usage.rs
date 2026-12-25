@@ -1,15 +1,45 @@
-//! VRAM in use by every program and by the others, as Windows counts it.
+//! VRAM in use on the adapter, as Windows counts it.
 //!
-//! The driver's memory budget is what Windows would like to give this process: it stays near the whole card while another
-//! program (a Blender render) holds several GiB, and the allocations that rely on it are then refused. Once a model
-//! fills the card it is the other way round: Windows lowers it by several hundred MiB that nobody uses.
+//! What a process may allocate on the card is the driver's budget for it (`VK_EXT_memory_budget`), less what it holds already:
+//! on Windows the driver refuses an allocation beyond it while several hundred MiB of the card are held by nobody (a 24 MiB
+//! buffer was refused with 497 MiB unused). Once a model has filled the card, Windows brings that budget down to what the
+//! process holds, and puts it back when the model is unloaded. Memory meant for later, such as an image encoder's, has to be
+//! taken during the load: what is only left free cannot be allocated any more.
 
 /// Dedicated memory in use on an adapter, in bytes.
-#[derive(Clone, Copy)]
-pub(crate) struct InUse {
+#[derive(Clone, Copy, Debug)]
+pub struct InUse {
     pub all: u64,
     /// `all` without this process.
     pub others: u64,
+}
+
+/// What the free VRAM of a device is computed from (`free_vram`).
+#[derive(Clone, Copy, Debug)]
+pub struct VramFigures {
+    /// Bytes of the device-local heap.
+    pub total: u64,
+    /// The driver's budget for this process (`VK_EXT_memory_budget`) and what this process has allocated on the heap.
+    pub budget: u64,
+    pub usage: u64,
+    /// What Windows says is in use on the adapter; `None` elsewhere.
+    pub in_use: Option<InUse>,
+}
+
+impl VramFigures {
+    /// What the process can allocate now: its budget, at most what the other programs leave (the desktop included: Windows
+    /// does not always move its memory out in time, and the allocations that count on it are then refused), less what the
+    /// process holds.
+    pub fn by_budget(&self) -> u64 {
+        let share = self.budget.min(self.in_use.map_or(self.total, |u| self.total.saturating_sub(u.others)));
+        share.saturating_sub(self.usage)
+    }
+
+    /// What no program holds on the adapter (`total` where Windows does not say). Not what a process can allocate: the
+    /// driver goes by its budget.
+    pub fn unused(&self) -> u64 {
+        self.total.saturating_sub(self.in_use.map_or(0, |u| u.all))
+    }
 }
 
 /// Memory in use on the adapter `luid` (`VkPhysicalDeviceIDProperties::deviceLUID`), `None` when Windows does not say.
@@ -89,7 +119,9 @@ pub(crate) fn dedicated_in_use(luid: [u8; 8]) -> Option<InUse> {
         }
         let all = sum(adapter, &luid).ok()??;
         // No instance yet: this process holds nothing.
-        let own = sum(process, &format!("pid_{}_{luid}", std::process::id())).ok()?.unwrap_or(0);
+        let own = sum(process, &format!("pid_{}_{luid}", std::process::id()))
+            .ok()?
+            .unwrap_or(0);
         Some(InUse {
             all,
             others: all.saturating_sub(own),
@@ -102,40 +134,55 @@ pub(crate) fn dedicated_in_use(_luid: [u8; 8]) -> Option<InUse> {
     None
 }
 
-/// Free VRAM out of `total`, from the driver's `budget` and `usage` for this process and what Windows says is in use.
-///
-/// - At most what the other programs leave, the desktop included: Windows does not always move its memory out in time, and
-///   the allocations that count on it are then refused.
-/// - At least what nobody uses, whatever the budget has become.
-pub(crate) fn free_vram(budget: u64, usage: u64, total: u64, in_use: Option<InUse>) -> u64 {
-    let Some(InUse { all, others }) = in_use else {
-        return budget.saturating_sub(usage);
-    };
-    let share = budget.min(total.saturating_sub(others));
-    share.saturating_sub(usage).max(total.saturating_sub(all))
+/// What this process can still allocate on the device (see [`VramFigures::by_budget`]).
+pub(crate) fn free_vram(f: VramFigures) -> u64 {
+    f.by_budget()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{free_vram, InUse};
+    use super::{free_vram, InUse, VramFigures};
 
     #[test]
-    fn free_vram_follows_the_other_programs_and_what_is_unused() {
+    fn free_vram_is_what_the_budget_leaves() {
         let free = |budget: u64, usage: u64, in_use: Option<(u64, u64)>| {
-            let in_use = in_use.map(|(all, others)| InUse {
-                all: all << 20,
-                others: others << 20,
-            });
-            free_vram(budget << 20, usage << 20, 16368 << 20, in_use) >> 20
+            let mib = 1u64 << 20;
+            free_vram(VramFigures {
+                total: 16368 * mib,
+                budget: budget * mib,
+                usage: usage * mib,
+                in_use: in_use.map(|(all, others)| InUse {
+                    all: all * mib,
+                    others: others * mib,
+                }),
+            }) >> 20
         };
         // Desktop only: what it leaves, a little less than the driver's figure.
         assert_eq!(free(15326, 0, Some((1243, 1243))), 15125);
-        // A model of ours fills the card and Windows has lowered the budget: what is unused stays free.
-        assert_eq!(free(14569, 14528, Some((15919, 1276))), 449);
+        // A model of ours fills the card and Windows has lowered the budget: 41 MiB, not the 449 MiB that nobody uses (measured:
+        // the driver refuses allocations then).
+        assert_eq!(free(14569, 14528, Some((15919, 1276))), 41);
         // Blender with 4.2 GiB: what is really left, not what the driver would like to give.
         assert_eq!(free(13430, 0, Some((5680, 5680))), 10688);
         // Without Windows' figures, and with a full card.
         assert_eq!(free(13430, 1000, None), 12430);
         assert_eq!(free(1000, 1000, Some((20000, 19000))), 0);
+    }
+
+    #[test]
+    fn unused_is_not_what_the_process_can_take() {
+        let mib = 1u64 << 20;
+        let f = VramFigures {
+            total: 16368 * mib,
+            budget: 14874 * mib,
+            usage: 14874 * mib,
+            in_use: Some(InUse {
+                all: 15635 * mib,
+                others: 601 * mib,
+            }),
+        };
+        // MolmoWeb2 27B loaded on a 16 GB card: the card has 733 MiB held by nobody, the process may take none of it.
+        assert_eq!(f.unused() >> 20, 733);
+        assert_eq!(f.by_budget() >> 20, 0);
     }
 }

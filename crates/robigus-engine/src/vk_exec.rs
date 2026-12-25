@@ -416,6 +416,23 @@ fn upload_f32(ctx: &Arc<VkContext>, g: &GgufFile, name: &str) -> Result<Buffer, 
     Ok(buf)
 }
 
+/// Diagnostic of `ROBIGUS_VK_ALLOC_LOG=1`: device memory asked of the driver since `mark`, against what the driver
+/// counts against the process. Returns the mark to pass after the next lot.
+fn account_memory(ctx: &Arc<VkContext>, mark: (u64, u64), what: &str) -> (u64, u64) {
+    let (bytes, allocs) = robigus_vk::device_local_asked();
+    if std::env::var_os("ROBIGUS_VK_ALLOC_LOG").is_some() {
+        eprintln!(
+            "robigus: {what}: {} MiB in {} allocations; {} MiB of device memory asked for in all, {} MiB counted by the driver, {} MiB free",
+            (bytes - mark.0) >> 20,
+            allocs - mark.1,
+            bytes >> 20,
+            ctx.vram_figures().map_or(0, |f| f.usage) >> 20,
+            ctx.vram_free().unwrap_or(0) >> 20
+        );
+    }
+    (bytes, allocs)
+}
+
 fn upload_weight(
     ctx: &Arc<VkContext>,
     g: &GgufFile,
@@ -896,6 +913,7 @@ impl VkExec {
             }
             first
         };
+        let mark = account_memory(&ctx, robigus_vk::device_local_asked(), "context and expert staging");
         for (i, &kind) in cfg.layer_kinds.iter().enumerate() {
             if i >= cfg.n_layer_phys {
                 let phys_i = i % cfg.n_layer_phys;
@@ -1348,6 +1366,7 @@ impl VkExec {
         } else {
             Some(upload_weight(&ctx, &g, req_tensor(&g, "output.weight")?, hdmd)?)
         };
+        let mark = account_memory(&ctx, mark, "weights");
 
         // Q8 packed KV cache: 9 u32 per 32 values (8 x 4 int8 + 1 f32 scale), ~1.78x the context
         // of the previous packed-FP16 layout for the same VRAM budget.
@@ -1376,6 +1395,7 @@ impl VkExec {
                 }
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let mark = account_memory(&ctx, mark, "KV cache");
         let qd = cfg.n_head * cfg.head_dim;
         let max_hdmd_k = cfg.n_embd.max(cfg.n_ff).max(qd).max(max_v_dim);
         let hdmd_buf = if hdmd.is_some() { mk(pb * max_hdmd_k)? } else { mk(4)? };
@@ -1435,7 +1455,7 @@ impl VkExec {
             .create_device_buffer(((1 + 2 * crate::expert_cache::MAX_IDS) * 4) as u64)
             .map_err(|e| EngineError::Backend(e.to_string()))?;
         let stats_every = std::env::var("ROBIGUS_EXPERT_STATS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-        Ok(Self {
+        let exec = Self {
             stats_every,
             stats_tokens: 0,
             expert_trace,
@@ -1528,7 +1548,9 @@ impl VkExec {
             output,
             cfg,
             ctx,
-        })
+        };
+        account_memory(&exec.ctx, mark, "activation buffers");
+        Ok(exec)
     }
 }
 

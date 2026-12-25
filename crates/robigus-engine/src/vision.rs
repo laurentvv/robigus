@@ -525,8 +525,17 @@ pub enum VisionEncoder {
 }
 
 impl VisionEncoder {
-    /// `gpu`: try the Vulkan encoder first (any failure to set it up falls back to the CPU one).
+    /// `gpu`: try the Vulkan encoder first. A Vulkan that cannot be set up (an attention width it has no kernel for) falls
+    /// back to the CPU one; running out of video memory is an error instead: the CPU encoder needs a minute per image
+    /// next to a model that fills the card, and the caller can say why.
     pub fn load(mmproj_path: impl AsRef<Path>, gpu: bool) -> Result<Self, EngineError> {
+        Self::load_budgeted(mmproj_path, gpu, 0)
+    }
+
+    /// `load`, with the Vulkan Qwen3-VL encoder holding work buffers for images of up to `pool_tokens` decoder tokens
+    /// (`vision_vk::Qwen3VlVkEncoder::load_pooled`: create it while its model loads). The other encoders need no VRAM
+    /// between two images and none is taken for them.
+    pub fn load_budgeted(mmproj_path: impl AsRef<Path>, gpu: bool, pool_tokens: usize) -> Result<Self, EngineError> {
         let probe = GgufFile::open(mmproj_path.as_ref()).ok();
         if probe.as_ref().is_some_and(crate::vision_muse::MuseVisionEncoder::is_muse) {
             drop(probe);
@@ -568,13 +577,44 @@ impl VisionEncoder {
         }
         #[cfg(feature = "vulkan")]
         if gpu {
-            match crate::vision_vk::Qwen3VlVkEncoder::load(mmproj_path.as_ref()) {
+            match crate::vision_vk::Qwen3VlVkEncoder::load_pooled(mmproj_path.as_ref(), pool_tokens) {
                 Ok(e) => return Ok(Self::Vk(Box::new(e))),
+                Err(e) if e.is_out_of_memory() => return Err(e),
                 Err(e) => eprintln!("robigus: Vulkan vision encoder unavailable ({e}); using the CPU encoder"),
             }
         }
         let _ = gpu;
         Ok(Self::Cpu(Box::new(Qwen3VlEncoder::load(mmproj_path)?)))
+    }
+
+    /// Most decoder tokens an image may take in this encoder as it is set up: what the Vulkan Qwen3-VL encoder's work
+    /// buffers hold (`usize::MAX` when every image takes memory of its own, and on the CPU).
+    pub fn image_tokens(&self) -> usize {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Self::Vk(e) => e.image_tokens(),
+            _ => usize::MAX,
+        }
+    }
+
+    /// Video memory the encoder holds, and what this process can still allocate on its device (the Qwen3-VL one on
+    /// Vulkan; nothing and unknown elsewhere).
+    pub fn vram(&self) -> (u64, Option<u64>) {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Self::Vk(e) => (e.vram_bytes(), e.vram_free()),
+            _ => (0, None),
+        }
+    }
+
+    /// Work buffers an image of `tokens` decoder tokens needs, beyond what the encoder holds; `None` where that is not
+    /// known (the CPU encoders need none).
+    pub fn work_bytes(&self, tokens: usize) -> Option<u64> {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Self::Vk(e) => Some(e.work_bytes(tokens)),
+            _ => None,
+        }
     }
 
     pub fn encode(&self, chw: &[f32], h: usize, w: usize) -> Result<VisionEmbeds, EngineError> {
@@ -620,14 +660,9 @@ impl VisionEncoder {
     }
 }
 
-/// Image preprocessing identical to llama.cpp's Qwen-VL path: the size is rounded to multiples of 32
-/// (patch 16 x merge 2) keeping the aspect ratio, scaled down to at most `max_tokens` merged tokens (and up to
-/// at least 8), resized bilinearly (align-corners, truncating to 8 bit) and normalised with mean = std = 0.5.
-/// `rgb` is `h * w * 3` interleaved bytes; returns the planar `[3][h'][w']` floats and `(h', w')`.
-pub fn preprocess(rgb: &[u8], w: usize, h: usize, max_tokens: usize) -> Result<(Vec<f32>, usize, usize), EngineError> {
-    if w == 0 || h == 0 || rgb.len() != w * h * 3 {
-        return Err(EngineError::Unsupported("empty or malformed image".into()));
-    }
+/// Size `preprocess` scales a `w x h` image to, as `(width, height)`: multiples of 32 that keep the aspect ratio, within
+/// `max_tokens` merged tokens (and at least 8).
+pub fn fit_size(w: usize, h: usize, max_tokens: usize) -> (usize, usize) {
     const ALIGN: usize = 32;
     let area = (ALIGN * ALIGN) as f32;
     let (min_px, max_px) = (8.0 * area, max_tokens.max(8) as f32 * area);
@@ -653,6 +688,18 @@ pub fn preprocess(rgb: &[u8], w: usize, h: usize, max_tokens: usize) -> Result<(
             w2 -= ALIGN;
         }
     }
+    (w2, h2)
+}
+
+/// Image preprocessing identical to llama.cpp's Qwen-VL path: the size is rounded to multiples of 32
+/// (patch 16 x merge 2) keeping the aspect ratio, scaled down to at most `max_tokens` merged tokens (and up to
+/// at least 8), resized bilinearly (align-corners, truncating to 8 bit) and normalised with mean = std = 0.5.
+/// `rgb` is `h * w * 3` interleaved bytes; returns the planar `[3][h'][w']` floats and `(h', w')`.
+pub fn preprocess(rgb: &[u8], w: usize, h: usize, max_tokens: usize) -> Result<(Vec<f32>, usize, usize), EngineError> {
+    if w == 0 || h == 0 || rgb.len() != w * h * 3 {
+        return Err(EngineError::Unsupported("empty or malformed image".into()));
+    }
+    let (w2, h2) = fit_size(w, h, max_tokens);
     let xr = if w2 > 1 { (w - 1) as f32 / (w2 - 1) as f32 } else { 0.0 };
     let yr = if h2 > 1 { (h - 1) as f32 / (h2 - 1) as f32 } else { 0.0 };
     let mut chw = vec![0f32; 3 * h2 * w2];

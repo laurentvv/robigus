@@ -18,6 +18,7 @@ pub(crate) use pipelines::*;
 pub use profile::*;
 pub use recorder::*;
 pub use select::*;
+pub use vram_usage::{InUse, VramFigures};
 pub use wtype::*;
 
 use ash::vk;

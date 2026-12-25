@@ -48,6 +48,15 @@ impl Default for EngineOptions {
     }
 }
 
+/// The image encoder a model is loaded with (`NativeEngine::load_with_vision`).
+#[derive(Debug, Clone)]
+pub struct VisionOpts {
+    /// The model's vision projector (`mmproj`).
+    pub mmproj: PathBuf,
+    /// Most decoder tokens an image may take: the encoder's work buffers are sized for an image of that many.
+    pub max_tokens: usize,
+}
+
 /// Which draft model (speculative decoding) a loaded engine uses.
 #[derive(Debug, Clone, Default)]
 pub enum DraftChoice {
@@ -289,19 +298,38 @@ pub struct NativeEngine {
     /// Which RoPE frequency-factor tensor the model runs with (its data offset; Phi-3 LongRoPE picks the short or the
     /// long set from the context size), so cached K rotated with one set is never restored under the other.
     rope_factors: Option<u64>,
+    /// The model's image encoder, loaded with it (`load_with_vision`).
+    vision: Option<Arc<crate::vision::VisionEncoder>>,
 }
 
 impl NativeEngine {
     pub fn load(path: impl AsRef<Path>, opts: EngineOptions) -> Result<Self, EngineError> {
-        Self::load_with(path, opts, DraftChoice::FromEnv)
+        Self::load_with(path, opts, DraftChoice::FromEnv, None)
     }
 
     /// Like `load`, with an explicit draft-model choice (per-model presets).
     pub fn load_with_draft(path: impl AsRef<Path>, opts: EngineOptions, draft: DraftChoice) -> Result<Self, EngineError> {
-        Self::load_with(path, opts, draft)
+        Self::load_with(path, opts, draft, None)
     }
 
-    fn load_with(path: impl AsRef<Path>, opts: EngineOptions, draft_choice: DraftChoice) -> Result<Self, EngineError> {
+    /// `load_with_draft`, and the model's image encoder set up with it (`vision`): its video memory is taken while the model
+    /// loads, which is when the card still gives any (see `robigus_vk`'s `vram_usage`). Without it the encoder is loaded
+    /// by whoever sends the first picture.
+    pub fn load_with_vision(
+        path: impl AsRef<Path>,
+        opts: EngineOptions,
+        draft: DraftChoice,
+        vision: Option<VisionOpts>,
+    ) -> Result<Self, EngineError> {
+        Self::load_with(path, opts, draft, vision)
+    }
+
+    fn load_with(
+        path: impl AsRef<Path>,
+        opts: EngineOptions,
+        draft_choice: DraftChoice,
+        vision: Option<VisionOpts>,
+    ) -> Result<Self, EngineError> {
         let model_path = std::fs::canonicalize(path.as_ref()).unwrap_or_else(|_| path.as_ref().to_path_buf());
         let mut gf = GgufFile::open(path).map_err(|e| EngineError::Gguf(e.to_string()))?;
         if gf
@@ -483,6 +511,19 @@ impl NativeEngine {
             }
         };
         let backend_name = exec.name();
+        // Right after the executor, while the process can still get the memory the planner left for the image encoder
+        // (`vision_vram_reserve`): later, the first picture may find none of it to take.
+        let vision = match vision {
+            Some(v) if opts.backend != BackendKind::CpuAvx2 => match crate::vision::VisionEncoder::load_budgeted(&v.mmproj, true, v.max_tokens)
+            {
+                Ok(e) => Some(Arc::new(e)),
+                Err(e) => {
+                    eprintln!("robigus: image encoder not set up with the model ({e}); it loads with the first picture");
+                    None
+                }
+            },
+            _ => None,
+        };
         let swa = exec.swa_plan().cloned().map(|p| {
             let leases = crate::swa_pool::SwaLeases::new(p.n_leases);
             (p, leases)
@@ -634,7 +675,7 @@ impl NativeEngine {
             max_ctx,
             backend_name,
             kv_format,
-            vram_bytes,
+            vram_bytes: vram_bytes + vision.as_ref().map_or(0, |v| v.vram().0),
             kv_cache_path: std::env::var("ROBIGUS_KV_CACHE_FILE")
                 .ok()
                 .filter(|s| !s.is_empty())
@@ -644,7 +685,13 @@ impl NativeEngine {
             model_len: g.file_len(),
             rope_factors: g.tensor("rope_freqs.weight").map(|t| t.offset),
             model_path,
+            vision,
         })
+    }
+
+    /// The model's image encoder when it was loaded with the model (`load_with_vision`).
+    pub fn vision(&self) -> Option<&Arc<crate::vision::VisionEncoder>> {
+        self.vision.as_ref()
     }
 
     /// Greedy continuation of `ctx` (already tokenized, special tokens included) by up to `k` tokens, for
@@ -3213,7 +3260,7 @@ fn build_draft_model(path: &Path, target_tok: &Tokenizer, opts: &EngineOptions) 
         max_ctx: opts.max_ctx,
         kv_pages: opts.kv_pages,
     };
-    let mut d = NativeEngine::load_with(path, d_opts, DraftChoice::Off)?;
+    let mut d = NativeEngine::load_with(path, d_opts, DraftChoice::Off, None)?;
     if !target_tok.accepts_draft_vocab(&d.tokenizer) {
         return Err(EngineError::Unsupported(
             "the draft model's vocabulary is not a prefix of the target model's".into(),
@@ -4554,8 +4601,10 @@ fn kv_page_bytes_split(cfg: &ModelConfig, q8: bool, pair_words: u64, layer_swa: 
     (global, swa)
 }
 
-/// VRAM the decoder leaves free for its Vulkan image encoder: the scratch of one image, plus the encoder file when it has
-/// to be in VRAM (Qwen3-VL's streams its blocks from host memory). 0 when no projector next to the model fits it.
+/// VRAM the decoder leaves free for its Vulkan image encoder: the work buffers of one image (`SCRATCH_BYTES`), plus what
+/// the encoder holds in between. A Qwen3-VL one keeps only its merger and staging buffers in VRAM (its blocks stream
+/// from host memory: `vision_vk::resident_bytes`); the others hold their whole file. 0 when no projector next to the model
+/// fits it.
 pub(crate) fn vision_vram_reserve(g: &GgufFile) -> u64 {
     let (Some(dir), Some(width)) = (g.path.parent(), g.arch_u64("embedding_length")) else {
         return 0;
@@ -4571,7 +4620,12 @@ pub(crate) fn vision_vram_reserve(g: &GgufFile) -> u64 {
         .filter(|m| m.get_u64("clip.vision.projection_dim") == Some(width))
         .map(|m| {
             let streams = m.get_str("clip.projector_type").or_else(|| m.get_str("clip.vision.projector_type")) == Some("qwen3vl_merger");
-            crate::vision::SCRATCH_BYTES + if streams { 128 << 20 } else { m.file_len() }
+            let held = match (streams, cfg!(feature = "vulkan")) {
+                (true, true) => crate::vision_vk::resident_bytes(&m),
+                (true, false) => 128 << 20,
+                _ => m.file_len(),
+            };
+            crate::vision::SCRATCH_BYTES + held
         })
         .max()
         .unwrap_or(0)

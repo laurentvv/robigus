@@ -1,6 +1,6 @@
 //! Shared server state: model catalog, residency (VRAM governor), loaded engines and bridges.
 use crate::*;
-use robigus_engine::{EngineOptions, NativeEngine};
+use robigus_engine::{EngineOptions, NativeEngine, VisionOpts};
 use robigus_federation::{hip_probe, HipProbe, LlamaBridgeHandle, ManagedLlamaBridge, MergenBridge, StrataBridge};
 use robigus_gguf::catalog::{scan, CatalogEntry};
 use robigus_gguf::preset::Presets;
@@ -64,9 +64,11 @@ pub struct AppState {
     pub requests_total: AtomicU64,
     /// Memoized `vision_mmproj` results per model id (probing opens GGUFs; cleared by `rescan`).
     vision_mmproj_cache: std::sync::Mutex<std::collections::HashMap<String, Option<std::path::PathBuf>>>,
+    /// Memoized projector types per model id (see `projector_type`).
+    projector_cache: std::sync::Mutex<HashMap<String, Option<String>>>,
     /// Memoized "the projector has an audio encoder" per model id (see `modalities`).
     audio_cache: std::sync::Mutex<std::collections::HashMap<String, bool>>,
-    telemetry_cache: std::sync::Mutex<Option<(Instant, Option<GpuTelemetry>, HostMemory, CpuInfo)>>,
+    telemetry_cache: std::sync::Mutex<Option<(Instant, Option<GpuTelemetry>, HostMemory, CpuInfo, Option<VramStatus>)>>,
     /// Last engine status read while the engine was idle, served while a generation holds it.
     active_status_cache: std::sync::Mutex<Option<ActiveEngineStatus>>,
 }
@@ -297,7 +299,19 @@ impl AppState {
         &self,
         entry: &CatalogEntry,
         mmproj: &std::path::Path,
-    ) -> Result<Arc<robigus_engine::vision::VisionEncoder>, String> {
+    ) -> Result<Arc<robigus_engine::vision::VisionEncoder>, (axum::http::StatusCode, String)> {
+        use axum::http::StatusCode;
+        let oom = |e: robigus_engine::EngineError| {
+            let free = robigus_engine::gpu_vram_figures().map_or_else(|| "unknown".to_string(), |f| format!("{} MiB", f.by_budget() >> 20));
+            (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!(
+                    "the image encoder of {} could not be set up, no image can be read by this model now ({}; {} of video memory can still be had). \
+                     Retry when the card is used less, or load the model with a smaller context",
+                    entry.id, e, free
+                ),
+            )
+        };
         {
             let slot = self.vision.lock().await;
             if let Some((id, enc)) = slot.as_ref() {
@@ -321,10 +335,17 @@ impl AppState {
         let path = mmproj.to_path_buf();
         // ROBIGUS_VISION_CPU=1 forces the CPU reference encoder (diagnostic: compare against the Vulkan one).
         let gpu = self.cfg.backend != BackendKind::CpuAvx2 && std::env::var_os("ROBIGUS_VISION_CPU").is_none();
-        let enc = tokio::task::spawn_blocking(move || robigus_engine::vision::VisionEncoder::load(&path, gpu))
+        let want = self.cfg.vision_max_tokens;
+        let enc = tokio::task::spawn_blocking(move || robigus_engine::vision::VisionEncoder::load_budgeted(&path, gpu, want))
             .await
-            .map_err(|e| e.to_string())?
-            .map_err(|e| format!("vision encoder load failed: {e}"))?;
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .map_err(|e| {
+                if e.is_out_of_memory() {
+                    oom(e)
+                } else {
+                    (StatusCode::INTERNAL_SERVER_ERROR, format!("vision encoder load failed: {e}"))
+                }
+            })?;
         let enc = Arc::new(enc);
         *slot = Some((entry.id.clone(), Arc::clone(&enc)));
         Ok(enc)
@@ -370,7 +391,8 @@ impl AppState {
     }
 
     /// Decodes the images and audio clips of a chat request and runs the vision / audio encoder on each. The error carries the HTTP
-    /// status: 400 for something the client sent, 500 for a failing model.
+    /// status: 400 for something the client sent, 413 for an image the image encoder cannot hold with the video memory it has,
+    /// 500 for a failing model.
     pub(crate) async fn prepare_images(
         &self,
         entry: &CatalogEntry,
@@ -384,11 +406,8 @@ impl AppState {
         let sources = crate::vision::extract_media(messages, tool_results_first).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
         use crate::vision::Media;
         let enc = if sources.iter().any(|m| matches!(m, Media::Image(_))) {
-            Some(
-                self.ensure_vision(entry, &mmproj)
-                    .await
-                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?,
-            )
+            // Its error is a 413 when the encoder has no video memory, a 500 otherwise.
+            Some(self.ensure_vision(entry, &mmproj).await?)
         } else {
             None
         };
@@ -401,7 +420,12 @@ impl AppState {
         } else {
             None
         };
-        let max_tokens = self.cfg.vision_max_tokens;
+        // An image takes at most `vision_max_tokens` decoder tokens, fewer when the encoder's work memory holds fewer (next to
+        // a model that fills the card: see `ensure_native`). The figure is part of the cache key, so a picture is not reused
+        // at a size another request had to settle for.
+        let max_tokens = enc
+            .as_ref()
+            .map_or(self.cfg.vision_max_tokens, |e| e.image_tokens().min(self.cfg.vision_max_tokens));
         let keys: Vec<String> = sources.iter().map(|m| image_key(&entry.id, max_tokens, m.bytes())).collect();
         let mut found: Vec<Option<Arc<robigus_engine::vision::VisionEmbeds>>> = {
             let c = self.vision_cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -413,6 +437,7 @@ impl AppState {
         if !todo.is_empty() {
             let lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let lost_in = Arc::clone(&lost);
+            let (model, configured) = (entry.id.clone(), self.cfg.vision_max_tokens);
             let encoded: Result<Vec<(usize, Arc<robigus_engine::vision::VisionEmbeds>)>, (StatusCode, String)> =
                 tokio::task::spawn_blocking(move || {
                     todo.iter()
@@ -428,17 +453,12 @@ impl AppState {
                                         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
                                 }
                             };
-                            let enc = enc.as_ref().expect("vision encoder");
-                            let (rgb, w, h) = crate::vision::decode_rgb(bytes).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-                            let (chw, ph, pw) = enc
-                                .preprocess(&rgb, w, h, max_tokens)
-                                .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-                            enc.encode(&chw, ph, pw).map(|e| (*i, Arc::new(e))).map_err(|e| {
-                                if e.is_device_lost() {
-                                    lost_in.store(true, Ordering::Relaxed);
-                                }
-                                (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
-                            })
+                            let enc = enc
+                                .as_ref()
+                                .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no image encoder for this model".to_string()))?;
+                            crate::vision::encode_image(enc, bytes, max_tokens, configured, &model)
+                                .map(|(emb, _)| (*i, emb))
+                                .map_err(|f| f.response(&model, &lost_in))
                         })
                         .collect::<Result<Vec<_>, (StatusCode, String)>>()
                 })
@@ -526,6 +546,7 @@ impl AppState {
             prompt_tokens_total: AtomicU64::new(0),
             requests_total: AtomicU64::new(0),
             vision_mmproj_cache: std::sync::Mutex::new(Default::default()),
+            projector_cache: std::sync::Mutex::new(HashMap::new()),
             audio_cache: std::sync::Mutex::new(Default::default()),
             telemetry_cache: std::sync::Mutex::new(None),
             active_status_cache: std::sync::Mutex::new(None),
@@ -573,6 +594,7 @@ impl AppState {
         let n = fresh.len();
         *self.catalog.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(fresh);
         self.vision_mmproj_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.projector_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.audio_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
         n
     }
@@ -896,8 +918,9 @@ impl AppState {
             kv_pages,
         };
         let template = self.presets.get(&entry.id, "chat-template-file").map(std::path::PathBuf::from);
+        let vision = self.vision_opts(entry);
         let load = move || {
-            let mut eng = NativeEngine::load_with_draft(&path, opts, draft).map_err(|e| e.to_string())?;
+            let mut eng = NativeEngine::load_with_vision(&path, opts, draft, vision).map_err(|e| e.to_string())?;
             if let Some(f) = template {
                 let text = std::fs::read_to_string(&f).map_err(|e| format!("chat template {}: {e}", f.display()))?;
                 eng.tokenizer.set_chat_template(text);
@@ -931,6 +954,7 @@ impl AppState {
             },
         );
         let multi = eng.supports_multi_slot();
+        let loaded_vision = eng.vision().cloned();
         self.active_max_ctx.store(eng.max_ctx() as u64, Ordering::Relaxed);
         self.cache_engine_status(&entry.id, &eng);
         {
@@ -943,11 +967,69 @@ impl AppState {
             });
         }
         *self.active_meta.write().unwrap() = Some((entry.id.clone(), fam, multi, opens));
+        if let Some(enc) = loaded_vision {
+            *self.vision.lock().await = Some((entry.id.clone(), enc));
+        }
         self.governor
             .lock()
             .await
             .set_state(&entry.id, vram, ModelResidencyState::ActiveGpu, Instant::now());
         Ok((fam, multi))
+    }
+
+    /// What the model is loaded with its image encoder (`NativeEngine::load_with_vision`): for a `qwen3vl_merger`
+    /// projector, the one whose Vulkan encoder holds work buffers. The other encoders load with the first picture, as
+    /// every encoder does on the CPU backend and with `ROBIGUS_VISION_CPU`.
+    fn vision_opts(&self, entry: &CatalogEntry) -> Option<VisionOpts> {
+        if std::env::var_os("ROBIGUS_VISION_CPU").is_some() || self.cfg.backend == BackendKind::CpuAvx2 {
+            return None;
+        }
+        let mmproj = self.vision_mmproj(entry)?;
+        (self.projector_type(entry).as_deref() == Some(PROJECTOR_QWEN3VL)).then(|| VisionOpts {
+            mmproj,
+            max_tokens: self.cfg.vision_max_tokens,
+        })
+    }
+
+    /// The projector type of `e`'s vision projector (`qwen3vl_merger`, `gemma4v`, ...), read once per model.
+    fn projector_type(&self, e: &CatalogEntry) -> Option<String> {
+        if let Some(t) = self.projector_cache.lock().unwrap_or_else(|p| p.into_inner()).get(&e.id) {
+            return t.clone();
+        }
+        let found = self
+            .vision_mmproj(e)
+            .and_then(|p| robigus_gguf::GgufFile::open(p).ok())
+            .and_then(|g| {
+                g.get_str("clip.projector_type")
+                    .or_else(|| g.get_str("clip.vision.projector_type"))
+                    .map(str::to_string)
+            });
+        self.projector_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(e.id.clone(), found.clone());
+        found
+    }
+
+    /// What an image may be for the model `id` as it is served now: the server's limit (`vision_max_tokens` decoder tokens), or
+    /// less when the resident model's image encoder holds less video memory than that needs.
+    pub(crate) async fn image_limit(&self, e: &CatalogEntry) -> Option<ImageLimit> {
+        if !self.modalities(e).contains(&"image") {
+            return None;
+        }
+        let configured = self.cfg.vision_max_tokens;
+        let loaded = {
+            let slot = self.vision.lock().await;
+            slot.as_ref().filter(|(id, _)| *id == e.id).map(|(_, enc)| enc.image_tokens())
+        };
+        let max_tokens = loaded.unwrap_or(usize::MAX).min(configured);
+        let qwen3vl = self.projector_type(e).as_deref() == Some(PROJECTOR_QWEN3VL);
+        Some(ImageLimit {
+            max_tokens,
+            // A token is 2 x 2 patches of 16 pixels there.
+            max_pixels: qwen3vl.then_some(max_tokens as u64 * 32 * 32),
+            limited_by: if max_tokens < configured { "vram" } else { "config" },
+        })
     }
 
     pub async fn ensure_bridge(&self, entry: &CatalogEntry) -> Result<String, String> {
@@ -1018,23 +1100,24 @@ impl AppState {
                 })
                 .collect()
         };
-        let (gpu, host_memory, cpu) = {
+        let (gpu, host_memory, cpu, vram) = {
             let now = Instant::now();
             let cached = {
                 let guard = self.telemetry_cache.lock().unwrap_or_else(|e| e.into_inner());
-                guard
-                    .as_ref()
-                    .and_then(|(ts, g, hm, ci)| (now.duration_since(*ts) < Duration::from_millis(400)).then_some((*g, *hm, *ci)))
+                guard.as_ref().and_then(|(ts, g, hm, ci, v)| {
+                    (now.duration_since(*ts) < Duration::from_millis(400)).then_some((*g, *hm, *ci, v.clone()))
+                })
             };
             match cached {
                 Some(hit) => hit,
                 None => {
                     let g = self.gpu.as_ref().map(|d| d.telemetry());
+                    let v = self.vram_status();
                     let hm = host_memory();
                     let ci = cpu_info();
                     let mut guard = self.telemetry_cache.lock().unwrap_or_else(|e| e.into_inner());
-                    *guard = Some((now, g, hm, ci));
-                    (g, hm, ci)
+                    *guard = Some((now, g, hm, ci, v.clone()));
+                    (g, hm, ci, v)
                 }
             }
         };
@@ -1059,6 +1142,7 @@ impl AppState {
         let (selected_gpu, gpu_devices) = self.gpu_devices_status();
         StatusSnapshot {
             gpu,
+            vram,
             gpu_devices,
             selected_gpu,
             host_memory,
@@ -1148,6 +1232,27 @@ impl AppState {
         (sel, devs)
     }
 
+    /// Memory of the selected GPU as this process's budget counts it (the Vulkan driver's and the OS's figures; `None`
+    /// when the driver reports no budget).
+    pub(crate) fn vram_status(&self) -> Option<VramStatus> {
+        let f = robigus_engine::gpu_vram_figures()?;
+        let name = self
+            .gpu_devices_status()
+            .1
+            .into_iter()
+            .find(|d| d.selected)
+            .map_or_else(|| "GPU".to_string(), |d| d.name);
+        Some(VramStatus {
+            name,
+            total_bytes: f.total,
+            budget_bytes: f.budget,
+            used_bytes: f.usage,
+            free_bytes: f.by_budget(),
+            adapter_used_bytes: f.in_use.map(|u| u.all),
+            others_used_bytes: f.in_use.map(|u| u.others),
+        })
+    }
+
     /// Updates the preferred GPU (`None` / `"auto"` = automatic). If a model is currently resident,
     /// unloads it so the next load initializes on the newly selected GPU. Returns `Ok(true)` if an
     /// active model was unloaded.
@@ -1230,9 +1335,44 @@ pub struct GpuDeviceStatus {
     pub selected: bool,
 }
 
+/// The projector of Qwen3-VL, Qwen3.5 and MolmoWeb2 models: the one whose Vulkan encoder holds work buffers.
+const PROJECTOR_QWEN3VL: &str = "qwen3vl_merger";
+
+/// What an image may be for a model (see [`AppState::image_limit`]).
+#[derive(Debug, Clone, Serialize)]
+pub struct ImageLimit {
+    /// Most decoder tokens an image takes: a larger one is scaled down to fit.
+    pub max_tokens: usize,
+    /// Most pixels an image covers (`None` where the encoder fixes the size itself).
+    pub max_pixels: Option<u64>,
+    /// `config`: the server's own limit (`--vision-max-tokens`). `vram`: less than that, for the video memory the loaded
+    /// model's image encoder could get.
+    pub limited_by: &'static str,
+}
+
+/// Memory of the selected GPU, as the driver accounts it to this process (`robigus_engine::gpu_vram_figures`).
+#[derive(Debug, Clone, Serialize)]
+pub struct VramStatus {
+    pub name: String,
+    /// Device-local memory of the card.
+    pub total_bytes: u64,
+    /// Memory the driver lets this process hold on the card.
+    pub budget_bytes: u64,
+    /// What this process holds there.
+    pub used_bytes: u64,
+    /// What this process can still allocate: its budget less what it holds, at most what the other programs leave.
+    pub free_bytes: u64,
+    /// Dedicated memory in use on the card by every program, and by all but this one; `None` where the OS does not say.
+    pub adapter_used_bytes: Option<u64>,
+    pub others_used_bytes: Option<u64>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct StatusSnapshot {
+    /// amdgpu telemetry (power, temperature, busier GPUs): Linux only, `None` on Windows.
     pub gpu: Option<GpuTelemetry>,
+    /// Memory of the selected GPU as the driver accounts it to this process; `None` without `VK_EXT_memory_budget`.
+    pub vram: Option<VramStatus>,
     /// Eligible Vulkan 1.4+ compute devices detected at startup.
     pub gpu_devices: Vec<GpuDeviceStatus>,
     /// Active GPU selector override (`None` = auto).

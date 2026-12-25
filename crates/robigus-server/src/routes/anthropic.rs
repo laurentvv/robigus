@@ -93,11 +93,13 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(mut
         match st.prepare_images(&entry, &req.messages, results_first).await {
             Ok(v) => v,
             Err((code, msg)) => {
-                return (
-                    code,
-                    Json(json!({ "type": "error", "error": { "type": "invalid_request_error", "message": msg } })),
-                )
-                    .into_response()
+                // A 413 is an image the model's image encoder cannot hold; Anthropic's name for it.
+                let ty = match code.as_u16() {
+                    413 => "request_too_large",
+                    500..=599 => "api_error",
+                    _ => "invalid_request_error",
+                };
+                return (code, Json(json!({ "type": "error", "error": { "type": ty, "message": msg } }))).into_response();
             }
         }
     } else {
