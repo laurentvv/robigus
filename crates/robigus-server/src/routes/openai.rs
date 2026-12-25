@@ -80,7 +80,7 @@ pub(crate) fn def_max_tok() -> usize {
 }
 
 /// Error response in the OpenAI shape, `{"error": {"message", "type", "code"}}` (SDKs read
-/// `error.message`).
+/// `error.message`). A 413 is the server's own: an image the model's image encoder cannot hold.
 pub(crate) fn oai_error(status: StatusCode, message: impl std::fmt::Display) -> Response {
     let ty = match status.as_u16() {
         401 | 403 => "authentication_error",
@@ -89,9 +89,14 @@ pub(crate) fn oai_error(status: StatusCode, message: impl std::fmt::Display) -> 
         400..=499 => "invalid_request_error",
         _ => "server_error",
     };
+    let code = if status == StatusCode::PAYLOAD_TOO_LARGE {
+        json!("image_too_large")
+    } else {
+        Value::Null
+    };
     (
         status,
-        Json(json!({ "error": { "message": message.to_string(), "type": ty, "code": null } })),
+        Json(json!({ "error": { "message": message.to_string(), "type": ty, "code": code } })),
     )
         .into_response()
 }

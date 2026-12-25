@@ -316,9 +316,140 @@ pub(crate) fn decode_rgb(bytes: &[u8]) -> Result<(Vec<u8>, usize, usize), String
     Ok((rgb.to_vec(), w as usize, h as usize))
 }
 
+/// Fewest decoder tokens an image is scaled down to for lack of video memory; below that it is refused. A 256 x 256
+/// picture already takes 64 tokens: less would describe a thumbnail.
+pub(crate) const MIN_IMAGE_TOKENS: usize = 64;
+
+/// An image the image encoder cannot hold with the video memory it has, even scaled down (see `encode_image`).
+pub(crate) struct TooLargeImage {
+    pub width: usize,
+    pub height: usize,
+    /// Decoder tokens the encoder could still hold: the smallest size an image is tried at.
+    pub cap: usize,
+    /// Video memory the encoder could still get, and what the image needed at that size.
+    pub free: Option<u64>,
+    pub need: Option<u64>,
+}
+
+impl TooLargeImage {
+    /// The client's error message.
+    pub(crate) fn message(&self, model: &str) -> String {
+        let (w, h) = robigus_engine::vision::fit_size(self.width, self.height, self.cap.max(1));
+        let memory = match (self.free, self.need) {
+            (Some(f), Some(n)) => format!(" with {} MiB of video memory left for it (the image needed {} MiB)", f >> 20, n >> 20),
+            (Some(f), None) => format!(" with {} MiB of video memory left for it", f >> 20),
+            _ => String::new(),
+        };
+        format!(
+            "image {}x{} is too large for model {model}: its image encoder cannot hold it, not even at {} tokens (about \
+             {w}x{h} for this shape){memory}. Send a smaller image, or retry when the card is used less.",
+            self.width, self.height, self.cap
+        )
+    }
+}
+
+/// Why an image could not be encoded.
+pub(crate) enum ImageFailure {
+    /// The image itself is unusable (not an image, more pixels or a longer side than any model takes).
+    Bad(String),
+    TooLarge(TooLargeImage),
+    Engine {
+        error: robigus_engine::EngineError,
+        width: usize,
+        height: usize,
+    },
+}
+
+impl ImageFailure {
+    fn engine(error: robigus_engine::EngineError, width: usize, height: usize) -> Self {
+        Self::Engine { error, width, height }
+    }
+
+    /// The HTTP error for the client, once what happened to the image is in the log.
+    pub(crate) fn response(
+        self,
+        model: &str,
+        device_lost: &std::sync::atomic::AtomicBool,
+    ) -> (axum::http::StatusCode, String) {
+        use axum::http::StatusCode;
+        match self {
+            Self::Bad(e) => (StatusCode::BAD_REQUEST, e),
+            Self::TooLarge(t) => {
+                tracing::warn!(
+                    model,
+                    image = %format_args!("{}x{}", t.width, t.height),
+                    tokens = t.cap,
+                    vram_free = ?t.free,
+                    vram_need = ?t.need,
+                    "image refused: not enough video memory for the image encoder"
+                );
+                (StatusCode::PAYLOAD_TOO_LARGE, t.message(model))
+            }
+            Self::Engine { error, width, height } => {
+                if error.is_device_lost() {
+                    device_lost.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                tracing::error!(
+                    model,
+                    image = %format_args!("{width}x{height}"),
+                    error = %error,
+                    "the image encoder failed"
+                );
+                (StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
+            }
+        }
+    }
+}
+
+/// Decodes and encodes one image at most `cap` decoder tokens (`configured`: the server's own limit, to tell a reduction
+/// forced by video memory). Buffers refused after all (the free figure moved between the sizing and the allocation) are
+/// retried with half the tokens, down to `MIN_IMAGE_TOKENS`.
+pub(crate) fn encode_image(
+    enc: &robigus_engine::vision::VisionEncoder,
+    bytes: &[u8],
+    cap: usize,
+    configured: usize,
+    model: &str,
+) -> Result<(std::sync::Arc<robigus_engine::vision::VisionEmbeds>, usize), ImageFailure> {
+    use robigus_engine::vision::fit_size;
+    let (rgb, w, h) = decode_rgb(bytes).map_err(ImageFailure::Bad)?;
+    let mut cap = cap;
+    loop {
+        let (chw, ph, pw) = enc.preprocess(&rgb, w, h, cap).map_err(|e| ImageFailure::Bad(e.to_string()))?;
+        match enc.encode(&chw, ph, pw) {
+            Ok(emb) => {
+                let (cw, ch) = fit_size(w, h, configured);
+                if cap < configured && ph * pw < cw * ch {
+                    tracing::info!(
+                        model,
+                        image = %format_args!("{w}x{h}"),
+                        encoded = %format_args!("{pw}x{ph}"),
+                        tokens = ph * pw / 1024,
+                        vram_free = ?enc.vram().1,
+                        "image scaled down to the video memory left for the image encoder"
+                    );
+                }
+                return Ok((std::sync::Arc::new(emb), cap));
+            }
+            Err(e) if e.is_out_of_memory() && cap / 2 >= MIN_IMAGE_TOKENS => cap /= 2,
+            Err(e) if e.is_out_of_memory() => {
+                return Err(ImageFailure::TooLarge(TooLargeImage {
+                    width: w,
+                    height: h,
+                    cap,
+                    free: enc.vram().1,
+                    need: enc.work_bytes(cap),
+                }));
+            }
+            Err(e) => return Err(ImageFailure::engine(e, w, h)),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::http::StatusCode;
     use serde_json::json;
 
     fn png_data_url() -> String {
@@ -446,5 +577,65 @@ mod tests {
             .write_to(&mut std::io::Cursor::new(&mut ok), image::ImageFormat::Png)
             .unwrap();
         assert!(decode_rgb(&ok).is_ok());
+    }
+
+    /// The 413 says what was received, what the encoder can take, and what memory it had: enough to pre-reduce the image
+    /// or to understand the refusal without probing.
+    #[test]
+    fn a_refused_image_tells_the_limit_and_the_memory() {
+        let t = TooLargeImage {
+            width: 1912,
+            height: 914,
+            cap: 64,
+            free: Some(12 << 20),
+            need: Some(31 << 20),
+        };
+        let m = t.message("molmoweb2-27b");
+        for part in ["1912x914", "molmoweb2-27b", "64 tokens", "352x160", "12 MiB", "31 MiB"] {
+            assert!(m.contains(part), "{part:?} missing from {m}");
+        }
+        assert!(!m.contains("unknown"), "{m}");
+        let (code, _) = ImageFailure::TooLarge(t).response("molmoweb2-27b", &Default::default());
+        assert_eq!(code, StatusCode::PAYLOAD_TOO_LARGE);
+        let unknown = TooLargeImage {
+            width: 10,
+            height: 10,
+            cap: 64,
+            free: None,
+            need: None,
+        }
+        .message("m");
+        // Without the figures (a driver that reports no budget) the message still tells the size that fits.
+        assert!(!unknown.contains("MiB") && unknown.contains("64 tokens"), "{unknown}");
+    }
+
+    /// A malformed image stays a 400, and an encoder that fails is a 500 that marks the device lost when the engine says so.
+    #[test]
+    fn other_image_failures_keep_their_status() {
+        let lost = std::sync::atomic::AtomicBool::new(false);
+        let (code, msg) = ImageFailure::Bad("unsupported or corrupt image".into()).response("m", &lost);
+        assert_eq!((code, msg.as_str()), (StatusCode::BAD_REQUEST, "unsupported or corrupt image"));
+        let e = |m: &str| robigus_engine::EngineError::Backend(m.to_string());
+        let (code, _) = ImageFailure::engine(e("vulkan error: ERROR_DEVICE_LOST"), 4, 4).response("m", &lost);
+        assert_eq!(code, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(lost.load(std::sync::atomic::Ordering::Relaxed));
+        let (code, _) = ImageFailure::engine(e("vulkan error: ERROR_OUT_OF_DEVICE_MEMORY"), 4, 4).response("m", &lost);
+        assert_eq!(code, StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    /// The size a picture is scaled to: the user's own bissection matrix, where 1440 x 810 loses less than 1536 x 768
+    /// takes (810 rounds down to 800, so the picture has 1125 tokens against 1152 for 1536 x 768).
+    #[test]
+    fn fit_size_rounds_each_side_to_32_pixels() {
+        let fit = |w: usize, h: usize| robigus_engine::vision::fit_size(w, h, 2048);
+        // A tiny picture is enlarged to the smallest size the encoder takes (8 tokens).
+        assert_eq!(fit(4, 4), (96, 96));
+        assert_eq!(fit(1440, 810), (1440, 800));
+        assert_eq!(fit(1536, 768), (1536, 768));
+        assert_eq!(fit(1912, 914), (1920, 928));
+        // Over the token budget: scaled down to it, the aspect ratio kept.
+        let (w, h) = fit(4000, 3000);
+        assert!(w * h <= 2048 * 32 * 32 && w % 32 == 0 && h % 32 == 0, "{w}x{h}");
+        assert!((w as f64 / h as f64 - 4.0 / 3.0).abs() < 0.03, "{w}x{h}");
     }
 }

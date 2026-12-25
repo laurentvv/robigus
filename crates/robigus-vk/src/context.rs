@@ -411,8 +411,9 @@ unsafe fn heap_budget(instance: &ash::Instance, pd: vk::PhysicalDevice, device_l
     (budget.heap_budget[i] > 0).then(|| (budget.heap_budget[i], budget.heap_usage[i]))
 }
 
-/// Free bytes of the largest device-local heap (see `heap_budget`), corrected by what is really in use (see `vram_usage`).
-unsafe fn device_local_free(instance: &ash::Instance, pd: vk::PhysicalDevice) -> Option<u64> {
+/// The figures the free VRAM of the largest device-local heap is computed from: the driver's `budget` and `usage` (see
+/// `heap_budget`), the heap size, and what is really in use on the adapter (see `vram_usage`).
+unsafe fn device_local_figures(instance: &ash::Instance, pd: vk::PhysicalDevice) -> Option<VramFigures> {
     let (budget, usage) = heap_budget(instance, pd, true)?;
     let mut id = vk::PhysicalDeviceIDProperties::default();
     let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut id);
@@ -428,7 +429,17 @@ unsafe fn device_local_free(instance: &ash::Instance, pd: vk::PhysicalDevice) ->
         .filter(|h| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
         .map(|h| h.size)
         .sum();
-    Some(crate::vram_usage::free_vram(budget, usage, total, in_use))
+    Some(VramFigures {
+        total,
+        budget,
+        usage,
+        in_use,
+    })
+}
+
+/// Free bytes of the largest device-local heap (see `heap_budget`), corrected by what is really in use (see `vram_usage`).
+unsafe fn device_local_free(instance: &ash::Instance, pd: vk::PhysicalDevice) -> Option<u64> {
+    Some(crate::vram_usage::free_vram(device_local_figures(instance, pd)?))
 }
 
 unsafe fn props_are_discrete(instance: &ash::Instance, pd: vk::PhysicalDevice) -> bool {
@@ -526,6 +537,30 @@ impl VkContext {
     pub fn selected_device_index(devices: &[VkDeviceInfo]) -> Result<usize, VkError> {
         let sel = preferred_gpu();
         select_device_index(devices, sel.as_deref())
+    }
+
+    /// Memory figures of the device [`VkContext::new`] would pick, for this process (see [`VramFigures`]); `None` where the
+    /// driver reports no budget. Costs an instance, not a device.
+    pub fn selected_vram_figures() -> Option<VramFigures> {
+        unsafe {
+            let entry = ash::Entry::load().ok()?;
+            let app_name = CString::new("robigus").unwrap();
+            let app_info = vk::ApplicationInfo::default().application_name(&app_name).api_version(API_VERSION);
+            let inst_ci = vk::InstanceCreateInfo::default().application_info(&app_info);
+            let instance = entry.create_instance(&inst_ci, None).ok()?;
+            let res = enumerate_eligible_devices(&instance);
+            let infos: Vec<VkDeviceInfo> = match &res {
+                Ok((eligible, _)) => eligible.iter().map(|e| e.info.clone()).collect(),
+                Err(_) => Vec::new(),
+            };
+            let picked = match res {
+                Ok((eligible, _)) => select_device_index(&infos, preferred_gpu().as_deref()).ok().map(|i| eligible[i].pd),
+                Err(_) => None,
+            };
+            let figures = picked.and_then(|pd| device_local_figures(&instance, pd));
+            instance.destroy_instance(None);
+            figures
+        }
     }
 
     /// Validates `selector` (`None` = auto) against `devices` and returns the matching index.
@@ -934,6 +969,11 @@ impl VkContext {
         unsafe { device_local_free(&self.instance, self._phys) }
     }
 
+    /// What `vram_free` is computed from, when the driver reports a memory budget.
+    pub fn vram_figures(&self) -> Option<VramFigures> {
+        unsafe { device_local_figures(&self.instance, self._phys) }
+    }
+
     /// Host memory the driver lets this process use for GPU-visible buffers in all (the budget of the largest heap that
     /// is not device-local, what is already allocated included), when it reports it.
     pub fn host_heap_budget(&self) -> Option<u64> {
@@ -955,10 +995,21 @@ impl VkContext {
         };
         // Diagnostic: ROBIGUS_VK_ALLOC_LOG=1 prints every VRAM buffer of 4 MiB or more and every refused one.
         if (size >= 4 << 20 || made.is_err()) && std::env::var_os("ROBIGUS_VK_ALLOC_LOG").is_some() {
+            let mib = |b: u64| b >> 20;
+            let how = match (made.is_ok(), self.vram_figures()) {
+                (true, _) => "taken".to_string(),
+                (false, None) => "REFUSED".to_string(),
+                (false, Some(f)) => format!(
+                    "REFUSED (budget {} MiB, held {} MiB, adapter in use {} MiB of {} MiB)",
+                    mib(f.budget),
+                    mib(f.usage),
+                    f.in_use.map_or(0, |u| mib(u.all)),
+                    mib(f.total)
+                ),
+            };
             eprintln!(
-                "robigus: VRAM {} MiB {} at {}, {} MiB free",
-                size >> 20,
-                if made.is_ok() { "taken" } else { "REFUSED" },
+                "robigus: VRAM {} MiB {how} at {}, {} MiB free",
+                mib(size),
                 std::panic::Location::caller(),
                 self.vram_free().unwrap_or(0) >> 20
             );

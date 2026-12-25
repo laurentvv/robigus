@@ -31,6 +31,12 @@ impl EngineError {
         ];
         matches!(self, EngineError::Backend(m) if MARKERS.iter().any(|k| m.contains(k)))
     }
+
+    /// True when the device had no memory left for a buffer (`ERROR_OUT_OF_DEVICE_MEMORY`): the device itself is fine,
+    /// and a smaller buffer may pass.
+    pub fn is_out_of_memory(&self) -> bool {
+        matches!(self, EngineError::Backend(m) if m.contains("OUT_OF_DEVICE_MEMORY") || m.contains("OUT_OF_HOST_MEMORY"))
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -491,6 +497,7 @@ mod tests {
         assert!(EngineError::Backend("vulkan error: ERROR_DEVICE_LOST".into()).is_device_lost());
         assert!(EngineError::Backend("hipError_t(719): unspecified launch failure".into()).is_device_lost());
         assert!(!EngineError::Backend("vulkan error: ERROR_OUT_OF_DEVICE_MEMORY".into()).is_device_lost());
-        assert!(!EngineError::KvExhausted.is_device_lost());
+        assert!(EngineError::Backend("vulkan error: ERROR_OUT_OF_DEVICE_MEMORY".into()).is_out_of_memory());
+        assert!(!EngineError::KvExhausted.is_out_of_memory());
     }
 }

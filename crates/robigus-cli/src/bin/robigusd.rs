@@ -42,6 +42,62 @@ struct Args {
     /// Most decoder tokens one image may take (larger images are scaled down)
     #[arg(long, env = "ROBIGUS_VISION_MAX_TOKENS", default_value_t = 2048)]
     vision_max_tokens: usize,
+    /// Also write the log to this file (plain text, appended): every request's errors are logged, with what they were about
+    #[arg(long, env = "ROBIGUS_LOG_FILE")]
+    log_file: Option<PathBuf>,
+}
+
+/// The log file of `--log-file`, next to the console: a tracing writer that locks the file for each line.
+#[derive(Clone)]
+struct LogFile(std::sync::Arc<std::sync::Mutex<std::fs::File>>);
+
+impl std::io::Write for LogFile {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).flush()
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogFile {
+    type Writer = LogFile;
+    fn make_writer(&'a self) -> LogFile {
+        self.clone()
+    }
+}
+
+/// Logs go to the console and, when `log_file` opens, to that file too. The file's path when it is written.
+fn init_logging(log_file: Option<PathBuf>) -> Option<PathBuf> {
+    use std::io::IsTerminal;
+    use tracing_subscriber::fmt::writer::MakeWriterExt;
+    // No colours where nobody reads them: a file, or a console a launcher redirects into one.
+    let ansi = std::io::stdout().is_terminal();
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
+    let file = log_file.and_then(|path| {
+        let opened = std::fs::OpenOptions::new().create(true).append(true).open(&path);
+        match opened {
+            Ok(f) => Some((path, LogFile(std::sync::Arc::new(std::sync::Mutex::new(f))))),
+            Err(e) => {
+                eprintln!("robigusd: log file {}: {e}", path.display());
+                None
+            }
+        }
+    });
+    match file {
+        Some((path, file)) => {
+            tracing_subscriber::fmt()
+                .with_ansi(ansi)
+                .with_env_filter(filter)
+                .with_writer(std::io::stdout.and(file))
+                .init();
+            Some(path)
+        }
+        None => {
+            tracing_subscriber::fmt().with_ansi(ansi).with_env_filter(filter).init();
+            None
+        }
+    }
 }
 
 fn main() -> anyhow::Result<()> {
@@ -64,9 +120,10 @@ fn main() -> anyhow::Result<()> {
 }
 
 async fn async_main(args: Args) -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
-        .init();
+    let log_file = init_logging(args.log_file);
+    if let Some(path) = &log_file {
+        tracing::info!(log = %path.display(), "robigusd also writes its log to a file");
+    }
     let backend = match args.backend.as_str() {
         "cpu" => BackendKind::CpuAvx2,
         "hip" => BackendKind::Hip,

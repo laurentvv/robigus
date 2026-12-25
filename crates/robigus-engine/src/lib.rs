@@ -56,10 +56,12 @@ pub mod xing_hip;
 pub use config::{is_native_arch, ModelConfig};
 pub use engine::{
     ActiveSlot, BackendKind, DraftChoice, EngineOptions, FinishReason, GenRequest, GenResult, NativeEngine, PendingSlot, ThinkingCfg,
-    Timings, TokenLogprob,
+    Timings, TokenLogprob, VisionOpts,
 };
 pub use exec::{EngineError, Executor, Out, SlotStep};
 pub use sampler::{Sampler, SamplerParams};
+#[cfg(feature = "vulkan")]
+pub use robigus_vk::{InUse, VramFigures};
 
 /// Eligible GPU device summary (for `robigus hw` and the Web UI device switcher).
 #[derive(Debug, Clone)]
@@ -93,6 +95,18 @@ pub fn list_gpu_devices() -> Vec<GpuDeviceInfo> {
     {
         Vec::new()
     }
+}
+
+/// Memory of the GPU [`list_gpu_devices`] would select, as the driver accounts it to this process; `None` without
+/// `VK_EXT_memory_budget` (see `robigus_vk::VramFigures`).
+#[cfg(feature = "vulkan")]
+pub fn gpu_vram_figures() -> Option<VramFigures> {
+    robigus_vk::VkContext::selected_vram_figures()
+}
+
+#[cfg(not(feature = "vulkan"))]
+pub fn gpu_vram_figures() -> Option<VramFigures> {
+    None
 }
 
 /// Returns the active GPU selector (`None` = automatic).

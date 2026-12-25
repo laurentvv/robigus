@@ -4,6 +4,20 @@ use ash::{vk, Device};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
+/// Device memory this process asked of the driver so far (bytes, allocations), never decremented: what the driver
+/// counts against the process is more, every allocation being rounded up (`device_local_asked`).
+static ASKED_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ASKED_ALLOCS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `(bytes, allocations)` of device memory asked of the driver so far. Printed against the driver's own figure
+/// under `ROBIGUS_VK_ALLOC_LOG=1`: the difference is its rounding of every allocation.
+pub fn device_local_asked() -> (u64, u64) {
+    (
+        ASKED_BYTES.load(Ordering::Relaxed),
+        ASKED_ALLOCS.load(Ordering::Relaxed),
+    )
+}
+
 /// Memory type for `flags`, preferring one without unrequested DEVICE_LOCAL / HOST_VISIBLE bits:
 /// with ReBAR (or on APUs) the first type that merely *contains* HOST_VISIBLE can be
 /// DEVICE_LOCAL VRAM, which would put "spill to system RAM" buffers (GTT KV cache, offloaded MoE
@@ -57,6 +71,10 @@ pub(crate) unsafe fn alloc_raw_buffer(
         dev.destroy_buffer(buf, None);
         dev.free_memory(mem, None);
         return Err(e.into());
+    }
+    if mp.memory_types[mem_type as usize].property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL) {
+        ASKED_BYTES.fetch_add(req.size, Ordering::Relaxed);
+        ASKED_ALLOCS.fetch_add(1, Ordering::Relaxed);
     }
     Ok((buf, mem))
 }

@@ -16,9 +16,27 @@ pub(crate) async fn ui_page() -> Html<&'static str> {
     Html(include_str!("../ui.html"))
 }
 
+/// `GET /health`: `gpu` is amdgpu's telemetry (Linux) or, where the OS has none (Windows), the name of the card in use;
+/// `vram` the selected card's memory as the driver accounts it to this process; `model` the resident native model
+/// (`null` when none is loaded, after an idle sleep for instance).
 pub(crate) async fn health(State(st): State<Arc<AppState>>) -> Json<Value> {
     let snap = st.status_snapshot().await;
-    Json(json!({ "status": "ok", "gpu": snap.gpu, "hip": snap.hip }))
+    let model = snap.active.as_ref().map(|a| {
+        json!({
+            "id": a.id,
+            "backend": a.backend,
+            "max_ctx": a.max_ctx,
+            "estimated_vram_bytes": a.estimated_vram_bytes,
+            "generating": a.generating,
+        })
+    });
+    // `null` here reads as "no graphics card": name the one in use where there is no telemetry to show.
+    let gpu = match (snap.gpu, &snap.vram) {
+        (Some(t), _) => json!(t),
+        (None, Some(v)) => json!({ "name": v.name, "telemetry": null }),
+        (None, None) => Value::Null,
+    };
+    Json(json!({ "status": "ok", "gpu": gpu, "vram": snap.vram, "model": model, "hip": snap.hip }))
 }
 
 pub(crate) async fn robigus_status(State(st): State<Arc<AppState>>) -> Json<StatusSnapshot> {
@@ -216,31 +234,33 @@ pub(crate) async fn metrics(State(st): State<Arc<AppState>>) -> String {
 
 pub(crate) async fn list_models(State(st): State<Arc<AppState>>) -> Json<Value> {
     let snap = st.status_snapshot().await;
-    // Only the resident model has a served context: it is clamped to the VRAM free when it loaded.
+    // Only the resident model has a served context: it is clamped to the VRAM free when it loaded. Its image limit can be
+    // lower too: the image encoder could get less video memory than the configured size needs.
     let active = snap.active.as_ref().map(|a| (a.id.clone(), a.max_ctx));
-    let data: Vec<Value> = snap
-        .models
-        .into_iter()
-        .filter(|m| !m.is_mmproj)
-        .map(|m| {
-            let served = active.as_ref().filter(|(id, _)| *id == m.id).map(|(_, c)| *c);
-            let details = json!({
-                "arch": m.arch,
-                "quant": m.quant,
-                "size_bytes": m.size_bytes,
-                "sha256": m.sha256,
-                "engine": m.engine,
-                "residency": m.residency,
-                "modalities": m.modalities,
-                "max_ctx": served,
-            });
-            json!({
-                "id": m.id,
-                "object": "model",
-                "owned_by": "robigus",
-                "robigus": details,
-            })
-        })
-        .collect();
+    let mut data = Vec::with_capacity(snap.models.len());
+    for m in snap.models.into_iter().filter(|m| !m.is_mmproj) {
+        let served = active.as_ref().filter(|(id, _)| *id == m.id).map(|(_, c)| *c);
+        let image = match st.find_model(&m.id) {
+            Some(e) => st.image_limit(&e).await,
+            None => None,
+        };
+        let details = json!({
+            "arch": m.arch,
+            "quant": m.quant,
+            "size_bytes": m.size_bytes,
+            "sha256": m.sha256,
+            "engine": m.engine,
+            "residency": m.residency,
+            "modalities": m.modalities,
+            "max_ctx": served,
+            "image": image,
+        });
+        data.push(json!({
+            "id": m.id,
+            "object": "model",
+            "owned_by": "robigus",
+            "robigus": details,
+        }));
+    }
     Json(json!({ "object": "list", "data": data }))
 }
