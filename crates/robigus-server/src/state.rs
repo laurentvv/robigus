@@ -1096,6 +1096,7 @@ impl AppState {
                     engine: kind.into(),
                     residency: g.state_of(&e.id),
                     is_mmproj: e.is_mmproj,
+                    decision_type: e.decision_type.clone(),
                     modalities,
                 })
                 .collect()
@@ -1169,6 +1170,9 @@ pub struct ModelStatus {
     pub engine: String,
     pub residency: ModelResidencyState,
     pub is_mmproj: bool,
+    /// Decision model family (`"kev"`, `"lev"`, `"openjev"`), omitted for generative models.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decision_type: Option<String>,
     /// Inputs a chat model accepts (`text`, `image`, `audio`); empty for projector files.
     pub modalities: Vec<&'static str>,
 }
@@ -1193,6 +1197,7 @@ pub(crate) fn engine_status(id: &str, e: &NativeEngine) -> ActiveEngineStatus {
             misses: t.misses,
             fill_bytes: t.fill_bytes,
         }),
+        decision_type: e.decision_type().map(str::to_string),
         generating: false,
     }
 }
@@ -1312,6 +1317,9 @@ pub struct ActiveEngineStatus {
     pub pager_allocs: u64,
     /// Routed-expert VRAM caches since load (MoE layers whose experts live in host memory); None without one.
     pub expert_cache: Option<ExpertCacheStatus>,
+    /// Decision model family when the resident model serves `/v1/systemone`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decision_type: Option<String>,
     /// The engine was busy generating; the other fields are the last idle snapshot.
     pub generating: bool,
 }

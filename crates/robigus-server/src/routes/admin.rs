@@ -22,13 +22,17 @@ pub(crate) async fn ui_page() -> Html<&'static str> {
 pub(crate) async fn health(State(st): State<Arc<AppState>>) -> Json<Value> {
     let snap = st.status_snapshot().await;
     let model = snap.active.as_ref().map(|a| {
-        json!({
+        let mut obj = json!({
             "id": a.id,
             "backend": a.backend,
             "max_ctx": a.max_ctx,
             "estimated_vram_bytes": a.estimated_vram_bytes,
             "generating": a.generating,
-        })
+        });
+        if let Some(ref dt) = a.decision_type {
+            obj["decision_type"] = json!(dt);
+        }
+        obj
     });
     // `null` here reads as "no graphics card": name the one in use where there is no telemetry to show.
     let gpu = match (snap.gpu, &snap.vram) {
@@ -244,7 +248,7 @@ pub(crate) async fn list_models(State(st): State<Arc<AppState>>) -> Json<Value> 
             Some(e) => st.image_limit(&e).await,
             None => None,
         };
-        let details = json!({
+        let mut details = json!({
             "arch": m.arch,
             "quant": m.quant,
             "size_bytes": m.size_bytes,
@@ -255,6 +259,9 @@ pub(crate) async fn list_models(State(st): State<Arc<AppState>>) -> Json<Value> 
             "max_ctx": served,
             "image": image,
         });
+        if let Some(ref dt) = m.decision_type {
+            details["decision_type"] = json!(dt);
+        }
         data.push(json!({
             "id": m.id,
             "object": "model",

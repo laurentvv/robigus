@@ -14,6 +14,8 @@ pub struct CatalogEntry {
     pub n_layers: u64,
     pub n_ctx_train: u64,
     pub sha256: Option<String>,
+    /// Decision model family (`{arch}.decision.type`, e.g. `"kev"`, `"lev"`, `"openjev"`), if any.
+    pub decision_type: Option<String>,
     /// A companion file, not a model to load or chat with: a vision / audio projector (`mmproj-*`, arch `clip`) or a
     /// speculative-decoding head (`mtp-*.gguf`, loaded next to its model). Only files whose name starts with `mtp-`
     /// count as heads: models with "mtp" elsewhere in the name carry their own NextN layer and are full models.
@@ -46,6 +48,7 @@ pub fn describe(path: &Path) -> Option<CatalogEntry> {
     };
     let g = GgufFile::open(path).ok()?;
     let is_mmproj = id.starts_with("mmproj") || id.starts_with("mtp-") || g.architecture() == Some("clip");
+    let decision_type = g.arch_str("decision.type").map(str::to_string);
     Some(CatalogEntry {
         id,
         path: path.to_path_buf(),
@@ -55,6 +58,7 @@ pub fn describe(path: &Path) -> Option<CatalogEntry> {
         n_layers: g.arch_u64("block_count").unwrap_or(0),
         n_ctx_train: g.arch_u64("context_length").unwrap_or(0),
         sha256: cached_sha256(path),
+        decision_type,
         is_mmproj,
     })
 }

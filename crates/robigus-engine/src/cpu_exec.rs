@@ -1728,6 +1728,30 @@ impl Executor for CpuExec {
         self.forward(0, pos, page_table, out)
     }
 
+    fn forward_batch_collect_hiddens(
+        &mut self,
+        tokens: &[u32],
+        pos0: usize,
+        page_table: &[u32],
+        out: Out,
+    ) -> Result<Vec<Vec<f32>>, EngineError> {
+        let mut hiddens = Vec::with_capacity(tokens.len());
+        for (i, &tok) in tokens.iter().enumerate() {
+            let is_last = i + 1 == tokens.len();
+            self.forward(
+                tok,
+                pos0 + i,
+                page_table,
+                Out {
+                    logits: is_last && out.logits,
+                    hidden: true,
+                },
+            )?;
+            hiddens.push(self.hidden.clone());
+        }
+        Ok(hiddens)
+    }
+
     fn export_kv_page(&self, layer: usize, page: u32, kv_dim: usize, out: &mut [f32]) -> Result<(), EngineError> {
         let n = 2 * ops::PAGE * kv_dim;
         let base = layer * self.layer_stride + page as usize * n;

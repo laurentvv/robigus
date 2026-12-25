@@ -8,6 +8,7 @@ mod chats;
 mod hf;
 mod llama_compat;
 mod openai;
+mod systemone;
 
 pub(crate) use admin::*;
 pub(crate) use anthropic::*;
@@ -17,3 +18,4 @@ pub(crate) use chats::*;
 pub(crate) use hf::*;
 pub(crate) use llama_compat::*;
 pub(crate) use openai::*;
+pub(crate) use systemone::*;

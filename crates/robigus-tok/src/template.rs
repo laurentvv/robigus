@@ -912,6 +912,48 @@ fn fence_descriptions(v: &mut serde_json::Value) {
     }
 }
 
+/// Compiled Jinja template from `tokenizer.chat_template.systemone` for TypeSafe System One
+/// decision models (`POST /v1/systemone`, llama.cpp PR #29818).
+pub struct SystemOneTemplate {
+    env: minijinja::Environment<'static>,
+}
+
+impl SystemOneTemplate {
+    pub fn new(source: &str) -> Result<Self, String> {
+        let mut env = minijinja::Environment::new();
+        env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
+        env.set_fuel(Some(5_000_000));
+        env.add_function("raise_exception", |msg: String| -> Result<String, minijinja::Error> {
+            Err(minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, msg))
+        });
+        env.add_test("iterable", |v: minijinja::Value| {
+            !v.is_none() && !v.is_undefined() && v.try_iter().is_ok()
+        });
+        env.add_filter(
+            "tojson",
+            |v: minijinja::Value, kwargs: minijinja::value::Kwargs| -> Result<String, minijinja::Error> {
+                let indent: Option<usize> = kwargs.get("indent")?;
+                let _: Option<bool> = kwargs.get("ensure_ascii")?;
+                let sort: Option<bool> = kwargs.get("sort_keys")?;
+                kwargs.assert_all_used()?;
+                let j =
+                    serde_json::to_value(&v).map_err(|e| minijinja::Error::new(minijinja::ErrorKind::BadSerialization, e.to_string()))?;
+                let j = if sort == Some(true) { sorted_json(&j) } else { j };
+                let mut out = String::new();
+                py_json(&j, indent, 0, &mut out);
+                Ok(out)
+            },
+        );
+        env.add_template_owned("systemone", source.to_string()).map_err(|e| e.to_string())?;
+        Ok(Self { env })
+    }
+
+    pub fn render(&self, context: &serde_json::Value) -> Result<String, String> {
+        let tpl = self.env.get_template("systemone").map_err(|e| e.to_string())?;
+        tpl.render(minijinja::Value::from(Serde(context))).map_err(|e| format!("{e:#}"))
+    }
+}
+
 /// ChatML-shaped templates that only the model's own source reproduces:
 /// - Qwen4 always opens with a `Reasoning effort is set to ...` system turn, generates after a bare `<think>`, and renders
 ///   tools and tool turns itself.

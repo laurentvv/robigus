@@ -300,6 +300,8 @@ pub struct NativeEngine {
     rope_factors: Option<u64>,
     /// The model's image encoder, loaded with it (`load_with_vision`).
     vision: Option<Arc<crate::vision::VisionEncoder>>,
+    /// TypeSafe System One decision head (`{arch}.decision.type`), loaded alongside the backbone.
+    decision: Option<Arc<crate::decision::DecisionHead>>,
 }
 
 impl NativeEngine {
@@ -343,6 +345,7 @@ impl NativeEngine {
         let mut opts = opts;
         opts.backend = effective_backend(&g, &cfg, opts.backend, true);
         let tokenizer = Tokenizer::from_gguf(&g).map_err(|e| EngineError::Gguf(e.to_string()))?;
+        let decision = crate::decision::DecisionHead::try_load(&g, &cfg, &tokenizer)?.map(Arc::new);
         // Draft model for speculative decoding: loaded first so it gets its VRAM before the target
         // sizes its own placement (a target that has to spill anyway loses at most a layer).
         let wants_draft = match &draft_choice {
@@ -514,14 +517,15 @@ impl NativeEngine {
         // Right after the executor, while the process can still get the memory the planner left for the image encoder
         // (`vision_vram_reserve`): later, the first picture may find none of it to take.
         let vision = match vision {
-            Some(v) if opts.backend != BackendKind::CpuAvx2 => match crate::vision::VisionEncoder::load_budgeted(&v.mmproj, true, v.max_tokens)
-            {
-                Ok(e) => Some(Arc::new(e)),
-                Err(e) => {
-                    eprintln!("robigus: image encoder not set up with the model ({e}); it loads with the first picture");
-                    None
+            Some(v) if opts.backend != BackendKind::CpuAvx2 => {
+                match crate::vision::VisionEncoder::load_budgeted(&v.mmproj, true, v.max_tokens) {
+                    Ok(e) => Some(Arc::new(e)),
+                    Err(e) => {
+                        eprintln!("robigus: image encoder not set up with the model ({e}); it loads with the first picture");
+                        None
+                    }
                 }
-            },
+            }
             _ => None,
         };
         let swa = exec.swa_plan().cloned().map(|p| {
@@ -686,12 +690,18 @@ impl NativeEngine {
             rope_factors: g.tensor("rope_freqs.weight").map(|t| t.offset),
             model_path,
             vision,
+            decision,
         })
     }
 
     /// The model's image encoder when it was loaded with the model (`load_with_vision`).
     pub fn vision(&self) -> Option<&Arc<crate::vision::VisionEncoder>> {
         self.vision.as_ref()
+    }
+
+    /// Decision model family (`"kev"`, `"lev"`, `"openjev"`), or `None` for standard generative models.
+    pub fn decision_type(&self) -> Option<&str> {
+        self.decision.as_ref().map(|d| d.kind.as_str())
     }
 
     /// Greedy continuation of `ctx` (already tokenized, special tokens included) by up to `k` tokens, for
@@ -1165,6 +1175,136 @@ impl NativeEngine {
             *s /= norm;
         }
         Ok((sum, tokens.len()))
+    }
+
+    /// Evaluates a TypeSafe System One decision request (`POST /v1/systemone`) in one shared-state pass.
+    ///
+    /// Every question's prompt shares the `state` prefix; the engine evaluates the longest common prefix
+    /// once, snapshots the recurrent DeltaNet state at the prefix boundary, and runs only each question's
+    /// short suffix on top of the shared KV pages.
+    pub fn decide(&mut self, body: &serde_json::Value) -> Result<crate::decision::DecisionResult, crate::decision::DecisionError> {
+        use crate::decision::{shared_prefix_len, DecisionError, DecisionResult};
+
+        let Some(head) = self.decision.as_ref().map(Arc::clone) else {
+            return Err(DecisionError::NotSupported("This model is not a decision model".into()));
+        };
+        let state = head.parse_state(body)?;
+        let questions = head.parse_questions(body)?;
+        let tasks = head.build_tasks(&state, &questions, &self.tokenizer)?;
+        let max_len = tasks.iter().map(|t| t.tokens.len()).max().unwrap_or(0);
+        if max_len == 0 {
+            return Err(DecisionError::InvalidRequest("empty decision prompt".into()));
+        }
+        if max_len > self.max_ctx {
+            return Err(DecisionError::InvalidRequest(format!(
+                "decision prompt length ({max_len} tokens) exceeds model context ({})",
+                self.max_ctx
+            )));
+        }
+
+        let input_tokens: usize = tasks.iter().map(|t| t.tokens.len()).sum();
+        let n_shared = shared_prefix_len(&tasks);
+        let head_eval = Arc::clone(&head);
+        let raw_scores = self
+            .scratch_eval(|e| e.decide_eval(&head_eval, &tasks, max_len, n_shared))
+            .map_err(DecisionError::Engine)?;
+
+        let mut answers = serde_json::Map::with_capacity(questions.len());
+        let mut cursor = 0usize;
+        for q in &questions {
+            let n_var = head.n_variants(q);
+            let q_scores = &raw_scores[cursor..cursor + n_var];
+            cursor += n_var;
+            answers.insert(q.id.clone(), head.format_answer(q, q_scores)?);
+        }
+        Ok(DecisionResult { answers, input_tokens })
+    }
+
+    fn decide_eval(
+        &mut self,
+        head: &crate::decision::DecisionHead,
+        tasks: &[crate::decision::DecisionTask],
+        max_len: usize,
+        n_shared: usize,
+    ) -> Result<Vec<Vec<f32>>, EngineError> {
+        use crate::decision::DecisionType;
+
+        self.exec.reserve_context(max_len, true)?;
+        let pages = self.alloc_pages(max_len.div_ceil(PAGE_TOKENS))?;
+        let res = (|| -> Result<Vec<Vec<f32>>, EngineError> {
+            let _ = self.exec.set_rope_delta(0);
+            let mut effective_shared = 0usize;
+            let mut prefix_rec: Option<Vec<u8>> = None;
+
+            if n_shared > 0 {
+                self.exec.reset_recurrent()?;
+                self.exec.forward_batch(
+                    &tasks[0].tokens[..n_shared],
+                    0,
+                    &pages,
+                    Out {
+                        logits: false,
+                        hidden: false,
+                    },
+                )?;
+                if self.cfg.is_hybrid {
+                    if let Some(blob) = self.exec.export_recurrent()? {
+                        prefix_rec = Some(blob);
+                        effective_shared = n_shared;
+                    }
+                } else {
+                    effective_shared = n_shared;
+                }
+            }
+
+            let mut all_scores = Vec::with_capacity(tasks.len());
+            for task in tasks {
+                let (suffix, pos0) = if effective_shared > 0 {
+                    if let Some(ref blob) = prefix_rec {
+                        if !self.exec.import_recurrent(blob)? {
+                            return Err(EngineError::Backend(
+                                "failed to restore shared decision prefix recurrent state".into(),
+                            ));
+                        }
+                    }
+                    (&task.tokens[effective_shared..], effective_shared)
+                } else {
+                    self.exec.reset_recurrent()?;
+                    (&task.tokens[..], 0)
+                };
+
+                let scores = match head.kind {
+                    DecisionType::Kev => {
+                        let hiddens = self.exec.forward_batch_collect_hiddens(
+                            suffix,
+                            pos0,
+                            &pages,
+                            Out {
+                                logits: false,
+                                hidden: false,
+                            },
+                        )?;
+                        head.score_kev(task, pos0, &hiddens)?
+                    }
+                    DecisionType::Lev | DecisionType::OpenJev => {
+                        self.exec.forward_batch(
+                            suffix,
+                            pos0,
+                            &pages,
+                            Out {
+                                logits: true,
+                                hidden: false,
+                            },
+                        )?;
+                        head.score_logits(task, self.exec.logits())?
+                    }
+                };
+                all_scores.push(scores);
+            }
+            Ok(all_scores)
+        })();
+        self.pager.release(&pages);
+        res
     }
 
     /// Generates completion tokens with Radix KV prefix reuse and calls `on_chunk` for each decoded UTF-8 piece.

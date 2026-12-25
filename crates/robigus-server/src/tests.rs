@@ -68,6 +68,7 @@ async fn loopback_security_middleware_enforces_host_and_auth() {
         ("GET", "/props", false),
         ("POST", "/tokenize", false),
         ("POST", "/apply-template", false),
+        ("POST", "/v1/systemone", false),
     ] {
         let (code, _) = call(&app, method, uri, None).await;
         assert_eq!(code == StatusCode::UNAUTHORIZED, !open, "{method} {uri}: {code}");
@@ -921,8 +922,71 @@ fn catalog_entry(id: &str, path: std::path::PathBuf) -> robigus_gguf::catalog::C
         n_layers: 0,
         n_ctx_train: 0,
         sha256: None,
+        decision_type: None,
         is_mmproj: false,
     }
+}
+
+#[tokio::test]
+async fn loopback_systemone_validation_and_error_codes() {
+    let cfg = ServerConfig {
+        models_dirs: Vec::new(),
+        allow_remote_host: false,
+        ..Default::default()
+    };
+    let app = build_router(AppState::new(cfg));
+
+    // Malformed JSON -> HTTP 400 (never 500).
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/systemone")
+                .header("host", "127.0.0.1")
+                .header("content-type", "application/json")
+                .body(Body::from("{not-json"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    // Invalid payloads -> HTTP 400.
+    for bad in [
+        json!({}),
+        json!({ "state": null, "questions": { "q": { "type": "noul", "instructions": "x" } } }),
+        json!({ "state": "ok", "questions": {} }),
+        json!({ "state": "ok", "questions": { "q": { "type": "unknown", "instructions": "x" } } }),
+        json!({ "state": "ok", "questions": { "q": { "type": "choice", "instructions": "x", "criteria": {} } } }),
+        json!({ "state": "ok", "questions": { "q": { "type": "score", "instructions": "x", "criteria": ["one"] } } }),
+        json!({ "state": "ok", "images": "not-an-array", "questions": { "q": { "type": "noul", "instructions": "x" } } }),
+        json!({ "state": "ok", "images": ["https://example.com/a.png"], "questions": { "q": { "type": "noul", "instructions": "x" } } }),
+    ] {
+        let (code, body) = call(&app, "POST", "/v1/systemone", Some(bad.clone())).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "expected 400 for {bad}, got {code}: {body}");
+    }
+
+    // Valid payload with no decision model in catalog -> HTTP 501.
+    let valid = json!({
+        "state": "Customer was billed twice.",
+        "questions": {
+            "refund": { "type": "noul", "instructions": "Is a refund requested?" }
+        }
+    });
+    let (code, body) = call(&app, "POST", "/v1/systemone", Some(valid)).await;
+    assert_eq!(code, StatusCode::NOT_IMPLEMENTED, "expected 501, got {code}: {body}");
+
+    // Valid payload with explicit unknown model -> HTTP 404.
+    let unknown_model = json!({
+        "model": "does-not-exist",
+        "state": "Customer was billed twice.",
+        "questions": {
+            "refund": { "type": "noul", "instructions": "Is a refund requested?" }
+        }
+    });
+    let (code, body) = call(&app, "POST", "/v1/systemone", Some(unknown_model)).await;
+    assert_eq!(code, StatusCode::NOT_FOUND, "expected 404, got {code}: {body}");
 }
 
 #[test]
