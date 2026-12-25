@@ -118,6 +118,7 @@ pub(crate) async fn attachment_get(State(st): State<Arc<AppState>>, AxPath(id): 
             [
                 (header::CONTENT_TYPE, "application/octet-stream"),
                 (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                (header::CACHE_CONTROL, "private, max-age=31536000, immutable"),
             ],
             data,
         )

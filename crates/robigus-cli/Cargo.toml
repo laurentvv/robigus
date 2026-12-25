@@ -15,7 +15,10 @@ path = "src/bin/robigus.rs"
 anyhow.workspace = true
 axum.workspace = true
 clap.workspace = true
+hyper = { version = "1", features = ["server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["server-auto", "tokio", "http1", "http2"] }
 libc.workspace = true
+tower = "0.5"
 robigus-engine = { path = "../robigus-engine" }
 robigus-federation = { path = "../robigus-federation" }
 robigus-gguf.workspace = true

@@ -68,6 +68,7 @@ async fn loopback_security_middleware_enforces_host_and_auth() {
         ("GET", "/props", false),
         ("POST", "/tokenize", false),
         ("POST", "/apply-template", false),
+        ("POST", "/v1/systemone", false),
     ] {
         let (code, _) = call(&app, method, uri, None).await;
         assert_eq!(code == StatusCode::UNAUTHORIZED, !open, "{method} {uri}: {code}");
@@ -921,8 +922,71 @@ fn catalog_entry(id: &str, path: std::path::PathBuf) -> robigus_gguf::catalog::C
         n_layers: 0,
         n_ctx_train: 0,
         sha256: None,
+        decision_type: None,
         is_mmproj: false,
     }
+}
+
+#[tokio::test]
+async fn loopback_systemone_validation_and_error_codes() {
+    let cfg = ServerConfig {
+        models_dirs: Vec::new(),
+        allow_remote_host: false,
+        ..Default::default()
+    };
+    let app = build_router(AppState::new(cfg));
+
+    // Malformed JSON -> HTTP 400 (never 500).
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/systemone")
+                .header("host", "127.0.0.1")
+                .header("content-type", "application/json")
+                .body(Body::from("{not-json"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    // Invalid payloads -> HTTP 400.
+    for bad in [
+        json!({}),
+        json!({ "state": null, "questions": { "q": { "type": "noul", "instructions": "x" } } }),
+        json!({ "state": "ok", "questions": {} }),
+        json!({ "state": "ok", "questions": { "q": { "type": "unknown", "instructions": "x" } } }),
+        json!({ "state": "ok", "questions": { "q": { "type": "choice", "instructions": "x", "criteria": {} } } }),
+        json!({ "state": "ok", "questions": { "q": { "type": "score", "instructions": "x", "criteria": ["one"] } } }),
+        json!({ "state": "ok", "images": "not-an-array", "questions": { "q": { "type": "noul", "instructions": "x" } } }),
+        json!({ "state": "ok", "images": ["https://example.com/a.png"], "questions": { "q": { "type": "noul", "instructions": "x" } } }),
+    ] {
+        let (code, body) = call(&app, "POST", "/v1/systemone", Some(bad.clone())).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "expected 400 for {bad}, got {code}: {body}");
+    }
+
+    // Valid payload with no decision model in catalog -> HTTP 501.
+    let valid = json!({
+        "state": "Customer was billed twice.",
+        "questions": {
+            "refund": { "type": "noul", "instructions": "Is a refund requested?" }
+        }
+    });
+    let (code, body) = call(&app, "POST", "/v1/systemone", Some(valid)).await;
+    assert_eq!(code, StatusCode::NOT_IMPLEMENTED, "expected 501, got {code}: {body}");
+
+    // Valid payload with explicit unknown model -> HTTP 404.
+    let unknown_model = json!({
+        "model": "does-not-exist",
+        "state": "Customer was billed twice.",
+        "questions": {
+            "refund": { "type": "noul", "instructions": "Is a refund requested?" }
+        }
+    });
+    let (code, body) = call(&app, "POST", "/v1/systemone", Some(unknown_model)).await;
+    assert_eq!(code, StatusCode::NOT_FOUND, "expected 404, got {code}: {body}");
 }
 
 #[test]
@@ -1293,5 +1357,294 @@ async fn preset_section_without_its_file_is_unknown() {
     assert_eq!(code, StatusCode::NOT_FOUND);
     let (code, _) = call(&app, "GET", "/props", None).await;
     assert_eq!(code, StatusCode::BAD_REQUEST);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn loopback_admin_api_key_separates_privileged_routes() {
+    let cfg = ServerConfig {
+        api_key: Some("inference-key".into()),
+        admin_api_key: Some("admin-secret".into()),
+        allow_remote_host: false,
+        ..Default::default()
+    };
+    let app = build_router(AppState::new(cfg));
+
+    let send = |method: &str, uri: &str, hdr: Option<(&str, &str)>, body: Option<Value>| {
+        let mut b = Request::builder().method(method).uri(uri).header("host", "127.0.0.1");
+        if let Some((k, v)) = hdr {
+            b = b.header(k, v);
+        }
+        let body = match body {
+            Some(v) => {
+                b = b.header("content-type", "application/json");
+                Body::from(v.to_string())
+            }
+            None => Body::empty(),
+        };
+        app.clone().oneshot(b.body(body).unwrap())
+    };
+
+    // Regular API key reaches non-admin routes.
+    assert_eq!(
+        send("GET", "/v1/models", Some(("authorization", "Bearer inference-key")), None)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    // Regular API key is refused (403) on admin/destructive routes.
+    for (method, uri, body) in [
+        ("POST", "/v1/robigus/settings", Some(json!({ "sleep_idle_seconds": 60 }))),
+        ("DELETE", "/v1/robigus/models/does-not-exist", None),
+        ("POST", "/v1/robigus/models/does-not-exist/sleep", None),
+        ("POST", "/v1/robigus/hf/downloads/clear", None),
+    ] {
+        let resp = send(method, uri, Some(("authorization", "Bearer inference-key")), body.clone())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{method} {uri}");
+        // Missing key still yields 401.
+        let unauth = send(method, uri, None, body).await.unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED, "{method} {uri}");
+    }
+
+    // Admin API key succeeds on both admin routes and regular routes (via Bearer or x-admin-key).
+    assert_eq!(
+        send(
+            "POST",
+            "/v1/robigus/settings",
+            Some(("x-admin-key", "admin-secret")),
+            Some(json!({ "sleep_idle_seconds": 90 })),
+        )
+        .await
+        .unwrap()
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        send("GET", "/v1/models", Some(("authorization", "Bearer admin-secret")), None)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn loopback_remote_origin_check_blocks_cross_origin_in_remote_mode() {
+    let cfg = ServerConfig {
+        allow_remote_host: true,
+        api_key: Some("lan-key".into()),
+        ..Default::default()
+    };
+    let app = build_router(AppState::new(cfg));
+
+    // Same-host Origin on a LAN address is allowed.
+    let ok_req = Request::builder()
+        .uri("/v1/models")
+        .header("host", "192.168.1.10:8090")
+        .header("origin", "http://192.168.1.10:8090")
+        .header("authorization", "Bearer lan-key")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(app.clone().oneshot(ok_req).await.unwrap().status(), StatusCode::OK);
+
+    // Cross-origin browser request against the LAN host is rejected.
+    let bad_req = Request::builder()
+        .uri("/v1/models")
+        .header("host", "192.168.1.10:8090")
+        .header("origin", "https://evil.example")
+        .header("authorization", "Bearer lan-key")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(app.clone().oneshot(bad_req).await.unwrap().status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn loopback_rate_limiting_protects_auth_and_costly_endpoints() {
+    let dir = std::env::temp_dir().join(format!("robigus-rl-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg = ServerConfig {
+        models_dirs: vec![dir.clone()],
+        api_key: Some("k".into()),
+        rate_limit_rpm: 3,
+        ..Default::default()
+    };
+    let app = build_router(AppState::new(cfg));
+
+    // Costly endpoint (PUT /v1/robigus/attachments): 3 allowed, 4th -> 429 + Retry-After.
+    for i in 0..3 {
+        let req = Request::builder()
+            .method("PUT")
+            .uri("/v1/robigus/attachments")
+            .header("host", "127.0.0.1")
+            .header("authorization", "Bearer k")
+            .body(Body::from(format!("payload-{i}")))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+    let blocked = Request::builder()
+        .method("PUT")
+        .uri("/v1/robigus/attachments")
+        .header("host", "127.0.0.1")
+        .header("authorization", "Bearer k")
+        .body(Body::from("payload-4"))
+        .unwrap();
+    let resp = app.clone().oneshot(blocked).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(resp.headers().contains_key("retry-after"));
+
+    // Repeated 401 auth failures trigger brute-force throttle (429 after 20 failures).
+    for _ in 0..20 {
+        let req = Request::builder()
+            .uri("/v1/models")
+            .header("host", "127.0.0.1")
+            .header("authorization", "Bearer wrong")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    }
+    let req = Request::builder()
+        .uri("/v1/models")
+        .header("host", "127.0.0.1")
+        .header("authorization", "Bearer wrong")
+        .body(Body::empty())
+        .unwrap();
+    let throttled = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(throttled.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(throttled.headers().contains_key("retry-after"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn loopback_observability_csp_metrics_cache_and_compression() {
+    let dir = std::env::temp_dir().join(format!("robigus-obs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let state = AppState::new(ServerConfig {
+        models_dirs: vec![dir.clone()],
+        ..Default::default()
+    });
+    state.http_metrics.observe_ttft_ms(250.0);
+    let app = build_router(state.clone());
+
+    // 1. /ui returns strict hash-based CSP, companion security headers, x-request-id, and gzip compression.
+    let ui_req = Request::builder()
+        .uri("/ui")
+        .header("host", "127.0.0.1")
+        .header("x-request-id", "trace-ui-01")
+        .header("accept-encoding", "gzip")
+        .body(Body::empty())
+        .unwrap();
+    let ui_resp = app.clone().oneshot(ui_req).await.unwrap();
+    assert_eq!(ui_resp.status(), StatusCode::OK);
+    assert_eq!(ui_resp.headers().get("x-request-id").unwrap(), "trace-ui-01");
+    assert_eq!(ui_resp.headers().get("content-encoding").unwrap(), "gzip");
+    assert_eq!(ui_resp.headers().get("x-frame-options").unwrap(), "DENY");
+    assert_eq!(ui_resp.headers().get("x-content-type-options").unwrap(), "nosniff");
+    assert_eq!(ui_resp.headers().get("referrer-policy").unwrap(), "no-referrer");
+    assert_eq!(ui_resp.headers().get("cache-control").unwrap(), "no-cache");
+    let csp = ui_resp.headers().get("content-security-policy").unwrap().to_str().unwrap();
+    assert!(csp.contains("script-src 'sha256-"), "{csp}");
+    assert!(!csp.contains("script-src 'unsafe-inline'"), "{csp}");
+    assert!(csp.contains("frame-ancestors 'none'") && csp.contains("object-src 'none'"), "{csp}");
+
+    // 2. Content-addressed attachments return immutable Cache-Control.
+    let put_req = Request::builder()
+        .method("PUT")
+        .uri("/v1/robigus/attachments")
+        .header("host", "127.0.0.1")
+        .body(Body::from("hello-attachment"))
+        .unwrap();
+    let put_resp = app.clone().oneshot(put_req).await.unwrap();
+    assert_eq!(put_resp.status(), StatusCode::OK);
+    assert!(put_resp.headers().get("x-request-id").is_some());
+    let put_body: Value = serde_json::from_slice(&put_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let att_id = put_body["id"].as_str().unwrap();
+
+    let get_req = Request::builder()
+        .uri(format!("/v1/robigus/attachments/{att_id}"))
+        .header("host", "127.0.0.1")
+        .body(Body::empty())
+        .unwrap();
+    let get_resp = app.clone().oneshot(get_req).await.unwrap();
+    assert_eq!(get_resp.status(), StatusCode::OK);
+    assert_eq!(
+        get_resp.headers().get("cache-control").unwrap(),
+        "private, max-age=31536000, immutable"
+    );
+
+    // 3. /metrics returns Prometheus text format with HELP/TYPE, route/status counters and latency histograms.
+    let m_req = Request::builder()
+        .uri("/metrics")
+        .header("host", "127.0.0.1")
+        .body(Body::empty())
+        .unwrap();
+    let m_resp = app.clone().oneshot(m_req).await.unwrap();
+    assert_eq!(m_resp.status(), StatusCode::OK);
+    assert_eq!(
+        m_resp.headers().get("content-type").unwrap(),
+        "text/plain; version=0.0.4; charset=utf-8"
+    );
+    let m_bytes = m_resp.into_body().collect().await.unwrap().to_bytes();
+    let m_text = String::from_utf8_lossy(&m_bytes);
+    assert!(m_text.contains("# HELP robigus_http_requests_total"));
+    assert!(m_text.contains("# TYPE robigus_http_request_duration_seconds histogram"));
+    assert!(m_text.contains("robigus_http_requests_total{route=\"/ui\",status_class=\"2xx\"} 1"));
+    assert!(m_text.contains("robigus_http_request_duration_seconds_bucket{le=\"+Inf\"}"));
+    assert!(m_text.contains("robigus_ttft_seconds_count 1"));
+
+    // 4. Shutdown is clean and idempotent when no model is resident.
+    state.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn loopback_chats_and_settings_http_roundtrip() {
+    let dir = std::env::temp_dir().join(format!("robigus-chats-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let state = AppState::new(ServerConfig {
+        models_dirs: vec![dir.clone()],
+        ..Default::default()
+    });
+    let app = build_router(state);
+
+    // Initially empty.
+    let (st, body) = call(&app, "GET", "/v1/robigus/chats", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), json!([]));
+
+    // PUT + GET round-trip.
+    let chat = json!({ "id": "chat-alpha_1", "title": "Hello", "updated": 1000, "messages": [{ "role": "user", "content": "hi" }] });
+    let (st, _) = call(&app, "PUT", "/v1/robigus/chats/chat-alpha_1", Some(chat)).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, body) = call(&app, "GET", "/v1/robigus/chats", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let list: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["title"], "Hello");
+
+    // Invalid chat id rejected.
+    let (st, _) = call(&app, "PUT", "/v1/robigus/chats/bad.id", Some(json!({}))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // DELETE removes chat.
+    let (st, _) = call(&app, "DELETE", "/v1/robigus/chats/chat-alpha_1", None).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let (st, body) = call(&app, "GET", "/v1/robigus/chats", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), json!([]));
+
+    // Settings update via HTTP.
+    let (st, body) = call(&app, "POST", "/v1/robigus/settings", Some(json!({ "sleep_idle_seconds": 300 }))).await;
+    assert_eq!(st, StatusCode::OK);
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["sleep_idle_seconds"], 300);
+
     let _ = std::fs::remove_dir_all(&dir);
 }

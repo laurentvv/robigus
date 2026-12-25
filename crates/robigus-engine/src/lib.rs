@@ -6,6 +6,7 @@ pub mod audio_gemma;
 pub mod audio_gemma_vk;
 pub mod config;
 pub mod cpu_exec;
+pub mod decision;
 #[cfg(feature = "vulkan")]
 pub mod dflash;
 pub mod engine;
@@ -54,14 +55,17 @@ pub mod xing_exec;
 pub mod xing_hip;
 
 pub use config::{is_native_arch, ModelConfig};
+pub use decision::{
+    DecisionError, DecisionHead, DecisionOption, DecisionQuestion, DecisionQuestionType, DecisionResult, DecisionTask, DecisionType,
+};
 pub use engine::{
     ActiveSlot, BackendKind, DraftChoice, EngineOptions, FinishReason, GenRequest, GenResult, NativeEngine, PendingSlot, ThinkingCfg,
     Timings, TokenLogprob, VisionOpts,
 };
 pub use exec::{EngineError, Executor, Out, SlotStep};
-pub use sampler::{Sampler, SamplerParams};
 #[cfg(feature = "vulkan")]
 pub use robigus_vk::{InUse, VramFigures};
+pub use sampler::{Sampler, SamplerParams};
 
 /// Eligible GPU device summary (for `robigus hw` and the Web UI device switcher).
 #[derive(Debug, Clone)]

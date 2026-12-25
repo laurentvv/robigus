@@ -491,7 +491,15 @@ impl Qwen3VlVkEncoder {
         let bufs = pooled.as_ref().map(|g| &**g).or(own.as_ref()).expect("work buffers");
         // Values that are never live together share a buffer.
         let WorkBufs {
-            hid, xn, qkv, attn, o, pos, taps, main, ..
+            hid,
+            xn,
+            qkv,
+            attn,
+            o,
+            pos,
+            taps,
+            main,
+            ..
         } = bufs;
         let (up, merged, fbuf) = (qkv, xn, o);
         ctx.upload(hid, 0, bytemuck::cast_slice(&p.hid)).map_err(be)?;
@@ -655,16 +663,13 @@ pub(crate) fn resident_bytes(g: &GgufFile) -> u64 {
         + widest("ffn_up", true, false)
         + widest("ffn_down", false, true);
     let deep: u64 = (0..n_blk)
-        .map(|i| matrix(g, &format!("v.deepstack.{i}.fc1"), false, false).bytes + matrix(g, &format!("v.deepstack.{i}.fc2"), false, false).bytes)
+        .map(|i| {
+            matrix(g, &format!("v.deepstack.{i}.fc1"), false, false).bytes + matrix(g, &format!("v.deepstack.{i}.fc2"), false, false).bytes
+        })
         .sum();
     // Per block four norms and their biases, and the biases of its four matrices; the merger's and the DeepStacks' too.
     let vectors = (n_blk * 16 * width * 4) as u64;
-    LIGHT_CONTEXT_BYTES
-        + stage
-        + deep
-        + matrix(g, "mm.0", false, false).bytes
-        + matrix(g, "mm.2", false, false).bytes
-        + vectors
+    LIGHT_CONTEXT_BYTES + stage + deep + matrix(g, "mm.0", false, false).bytes + matrix(g, "mm.2", false, false).bytes + vectors
 }
 
 #[cfg(test)]
@@ -681,12 +686,13 @@ mod tests {
         let g = GgufFile::open(std::path::Path::new(&path)).unwrap();
         let dims = dims_of(&g);
         let per_token = dims.work(9).bytes(dims.taps) - dims.work(8).bytes(dims.taps);
-        assert_eq!(
-            dims.work(100).bytes(dims.taps) - dims.work(90).bytes(dims.taps),
-            10 * per_token
-        );
+        assert_eq!(dims.work(100).bytes(dims.taps) - dims.work(90).bytes(dims.taps), 10 * per_token);
         // A 2048-token image (the server's default limit) fits in what the planner leaves for it.
-        assert!(dims.work(2048).bytes(dims.taps) <= SCRATCH_BYTES, "{}", dims.work(2048).bytes(dims.taps));
+        assert!(
+            dims.work(2048).bytes(dims.taps) <= SCRATCH_BYTES,
+            "{}",
+            dims.work(2048).bytes(dims.taps)
+        );
         let resident = resident_bytes(&g);
         assert!(resident > LIGHT_CONTEXT_BYTES && resident < LIGHT_CONTEXT_BYTES + g.file_len());
     }
@@ -703,7 +709,10 @@ mod tests {
         };
         let bytes = |tokens: usize| dims.work(tokens).bytes(dims.taps);
         assert_eq!(fitting_tokens(&dims, Some(u64::MAX), 2048), 2048);
-        assert_eq!(fitting_tokens(&dims, None, 2048), if bytes(2048) <= SCRATCH_BYTES { 2048 } else { 0 });
+        assert_eq!(
+            fitting_tokens(&dims, None, 2048),
+            if bytes(2048) <= SCRATCH_BYTES { 2048 } else { 0 }
+        );
         // Room for half a 2048-token image and a good deal more: no halving down to 1024.
         let half = bytes(1024);
         let room = half + (bytes(2048) - half) / 2;
@@ -711,7 +720,10 @@ mod tests {
         assert!(t > 1024 && t < 2048, "{t}");
         assert!(bytes(t) <= room && bytes(t + 1) > room, "{t}");
         assert_eq!(fitting_tokens(&dims, Some(bytes(MIN_POOL_TOKENS - 1) + POOL_MARGIN), 2048), 0);
-        assert_eq!(fitting_tokens(&dims, Some(bytes(MIN_POOL_TOKENS) + POOL_MARGIN), 2048), MIN_POOL_TOKENS);
+        assert_eq!(
+            fitting_tokens(&dims, Some(bytes(MIN_POOL_TOKENS) + POOL_MARGIN), 2048),
+            MIN_POOL_TOKENS
+        );
         assert_eq!(fitting_tokens(&dims, Some(u64::MAX), 8), MIN_POOL_TOKENS);
     }
 

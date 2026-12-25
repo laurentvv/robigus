@@ -105,7 +105,7 @@ current version, so treat them as unverified.
 | Architecture | Models | Tested here |
 | :--- | :--- | :---: |
 | `qwen4exp` | Qwen4-35B-A3B (MoE, image input, built-in MTP drafting) | yes |
-| `qwen35` | Qwen3.5 and Qwen3.8 dense models, SmolSwarm, MolmoWeb2, Ornith, Ternary-Bonsai | yes |
+| `qwen35` | Qwen3.5 and Qwen3.8 dense models, SmolSwarm, MolmoWeb2, Ornith, Ternary-Bonsai, System One decision models (Kev-0.8B / 4B / 9B, Lev, OpenJev text via `POST /v1/systemone`) | yes (incl. Kev-4B, Kev-9B) |
 | `qwen35moe` | Qwen3.5-35B-A3B, Qwen3.5-122B-A10B | |
 | `qwen3vl` | Qwen3-VL 2B / 4B / 8B (image input), Qwen3-ASR (speech to text) | yes (8B) |
 | `qwen3moe` | Qwen3-30B-A3B | |

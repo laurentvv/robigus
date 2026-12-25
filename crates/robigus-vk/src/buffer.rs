@@ -12,10 +12,7 @@ static ASKED_ALLOCS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 /// `(bytes, allocations)` of device memory asked of the driver so far. Printed against the driver's own figure
 /// under `ROBIGUS_VK_ALLOC_LOG=1`: the difference is its rounding of every allocation.
 pub fn device_local_asked() -> (u64, u64) {
-    (
-        ASKED_BYTES.load(Ordering::Relaxed),
-        ASKED_ALLOCS.load(Ordering::Relaxed),
-    )
+    (ASKED_BYTES.load(Ordering::Relaxed), ASKED_ALLOCS.load(Ordering::Relaxed))
 }
 
 /// Memory type for `flags`, preferring one without unrequested DEVICE_LOCAL / HOST_VISIBLE bits:
@@ -72,7 +69,10 @@ pub(crate) unsafe fn alloc_raw_buffer(
         dev.free_memory(mem, None);
         return Err(e.into());
     }
-    if mp.memory_types[mem_type as usize].property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL) {
+    if mp.memory_types[mem_type as usize]
+        .property_flags
+        .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+    {
         ASKED_BYTES.fetch_add(req.size, Ordering::Relaxed);
         ASKED_ALLOCS.fetch_add(1, Ordering::Relaxed);
     }

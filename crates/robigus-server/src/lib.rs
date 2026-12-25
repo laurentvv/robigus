@@ -3,6 +3,7 @@
 pub mod batch;
 mod documents;
 mod hf;
+pub mod observability;
 pub mod reasoning;
 mod routes;
 mod security;
@@ -12,14 +13,22 @@ mod tests;
 pub mod tools;
 mod vision;
 
-use axum::middleware::{self};
+use axum::extract::{Request as AxRequest, State};
+use axum::http::{Method, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::Response;
 use axum::routing::{get, post};
 use axum::Router;
 use robigus_engine::BackendKind;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
+use tower_http::compression::predicate::{NotForContentType, Predicate};
+use tower_http::compression::{CompressionLayer, DefaultPredicate};
 use tower_http::limit::RequestBodyLimitLayer;
 
+pub(crate) use observability::observability_middleware;
+pub use observability::HttpMetrics;
 pub(crate) use routes::*;
 pub(crate) use security::*;
 pub use state::*;
@@ -35,7 +44,17 @@ pub struct ServerConfig {
     /// Explicit KV page count; when None the server uses `2 * max_ctx / 16` pages.
     pub kv_pages: Option<usize>,
     pub api_key: Option<String>,
+    /// Optional separate API key required for admin/destructive routes (model delete/load/sleep, settings, HF downloads).
+    pub admin_api_key: Option<String>,
     pub allow_remote_host: bool,
+    /// Explicit opt-in allowing non-loopback binding without `--api-key`.
+    pub allow_unauthenticated: bool,
+    /// Per-IP requests-per-minute cap for costly non-inference endpoints (`0` disables rate limiting).
+    pub rate_limit_rpm: u32,
+    /// Per-request timeout in seconds for fast non-streaming metadata/admin endpoints (`0` disables).
+    pub route_timeout_seconds: u64,
+    /// Max seconds a generation job may wait in the batch queue before starting (`0` disables).
+    pub queue_timeout_seconds: u64,
     /// Serve vision models (Qwen3-VL, Qwen4, Gemma 3, Gemma 4: a decoder with a vision `mmproj` next to it) with the
     /// native engine, with image input. Off (`ROBIGUS_NATIVE_VISION=0`): they stay on the llama-server bridge.
     pub native_vision: bool,
@@ -66,7 +85,21 @@ impl Default for ServerConfig {
                 .and_then(|v| v.parse::<usize>().ok())
                 .filter(|&v| v > 0),
             api_key: std::env::var("ROBIGUS_API_KEY").ok().filter(|s| !s.is_empty()),
+            admin_api_key: std::env::var("ROBIGUS_ADMIN_API_KEY").ok().filter(|s| !s.is_empty()),
             allow_remote_host: std::env::var("ROBIGUS_ALLOW_REMOTE_HOST").ok().as_deref() == Some("1"),
+            allow_unauthenticated: std::env::var("ROBIGUS_ALLOW_UNAUTHENTICATED").ok().as_deref() == Some("1"),
+            rate_limit_rpm: std::env::var("ROBIGUS_RATE_LIMIT_RPM")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(120),
+            route_timeout_seconds: std::env::var("ROBIGUS_ROUTE_TIMEOUT_SECONDS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(30),
+            queue_timeout_seconds: std::env::var("ROBIGUS_QUEUE_TIMEOUT_SECONDS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(300),
             native_vision: !matches!(std::env::var("ROBIGUS_NATIVE_VISION").ok().as_deref(), Some("0" | "false")),
             vision_max_tokens: std::env::var("ROBIGUS_VISION_MAX_TOKENS")
                 .ok()
@@ -124,12 +157,50 @@ fn native_api(prefix: &str) -> Router<Arc<AppState>> {
         .route(&at("hf/downloads/{id}/resume"), post(hf_resume))
 }
 
+/// Fast non-streaming metadata/admin routes guarded by `ServerConfig::route_timeout_seconds`.
+fn is_fast_timeout_route(method: &Method, path: &str) -> bool {
+    matches!(
+        path,
+        "/health"
+            | "/metrics"
+            | "/v1/models"
+            | "/props"
+            | "/tokenize"
+            | "/v1/robigus/status"
+            | "/v1/robigus/settings"
+            | "/v1/robigus/chats"
+            | "/v1/robigus/documents/estimate"
+            | "/v1/robigus/attachments"
+            | "/v1/robigus/hf/search"
+            | "/v1/robigus/hf/files"
+            | "/v1/robigus/hf/download"
+            | "/v1/robigus/hf/downloads"
+            | "/v1/robigus/hf/downloads/clear"
+    ) || path.starts_with("/v1/robigus/chats/")
+        || path.starts_with("/v1/robigus/attachments/")
+        || (method == Method::POST
+            && path.starts_with("/v1/robigus/hf/downloads/")
+            && (path.ends_with("/cancel") || path.ends_with("/resume")))
+}
+
+async fn route_timeout_middleware(State(st): State<Arc<AppState>>, req: AxRequest, next: Next) -> Response {
+    let secs = st.cfg.route_timeout_seconds;
+    if secs == 0 || !is_fast_timeout_route(req.method(), req.uri().path()) {
+        return next.run(req).await;
+    }
+    match tokio::time::timeout(Duration::from_secs(secs), next.run(req)).await {
+        Ok(resp) => resp,
+        Err(_) => oai_error(StatusCode::GATEWAY_TIMEOUT, format!("request timed out after {secs}s")),
+    }
+}
+
 pub fn build_router(state: Arc<AppState>) -> Router {
     if state.cfg.allow_remote_host && state.cfg.api_key.is_none() {
         tracing::warn!(
-            "ROBIGUS_ALLOW_REMOTE_HOST=1 without ROBIGUS_API_KEY disables the Host/Origin checks and leaves the load/sleep admin endpoints open to any web page or host; set ROBIGUS_API_KEY"
+            "ROBIGUS_ALLOW_REMOTE_HOST=1 without ROBIGUS_API_KEY leaves API endpoints unauthenticated on non-loopback hosts; set ROBIGUS_API_KEY"
         );
     }
+    let compression = CompressionLayer::new().compress_when(DefaultPredicate::new().and(NotForContentType::SSE));
     Router::new()
         .route("/", get(ui_page))
         .route("/ui", get(ui_page))
@@ -139,6 +210,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/completions", post(completions))
         .route("/v1/embeddings", post(embeddings))
+        .route("/v1/systemone", post(systemone))
         .route("/v1/audio/transcriptions", post(audio_transcriptions))
         .route("/v1/messages", post(anthropic_messages))
         .route("/v1/messages/count_tokens", post(anthropic_count_tokens))
@@ -146,7 +218,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/tokenize", post(tokenize))
         .route("/apply-template", post(apply_template))
         .merge(native_api("/v1/robigus"))
+        .layer(middleware::from_fn_with_state(state.clone(), route_timeout_middleware))
         .layer(middleware::from_fn_with_state(state.clone(), security_middleware))
+        .layer(middleware::from_fn_with_state(state.clone(), observability_middleware))
+        .layer(compression)
         // axum's extractors (Json, Bytes) apply their own 2 MB default unless told otherwise,
         // which made long audio uploads and very large prompts fail with 413 despite the 64 MB
         // transport limit below.

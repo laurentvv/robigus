@@ -535,6 +535,11 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(mut
             }))
             .into_response()
         }
+        Ok(Err(e)) if e == batch::QUEUE_TIMEOUT_ERR => (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(json!({ "type": "error", "error": { "type": "api_error", "message": e } })),
+        )
+            .into_response(),
         Ok(Err(e)) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "type": "error", "error": { "type": "api_error", "message": e } })),

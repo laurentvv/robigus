@@ -336,7 +336,11 @@ impl TooLargeImage {
     pub(crate) fn message(&self, model: &str) -> String {
         let (w, h) = robigus_engine::vision::fit_size(self.width, self.height, self.cap.max(1));
         let memory = match (self.free, self.need) {
-            (Some(f), Some(n)) => format!(" with {} MiB of video memory left for it (the image needed {} MiB)", f >> 20, n >> 20),
+            (Some(f), Some(n)) => format!(
+                " with {} MiB of video memory left for it (the image needed {} MiB)",
+                f >> 20,
+                n >> 20
+            ),
             (Some(f), None) => format!(" with {} MiB of video memory left for it", f >> 20),
             _ => String::new(),
         };
@@ -366,11 +370,7 @@ impl ImageFailure {
     }
 
     /// The HTTP error for the client, once what happened to the image is in the log.
-    pub(crate) fn response(
-        self,
-        model: &str,
-        device_lost: &std::sync::atomic::AtomicBool,
-    ) -> (axum::http::StatusCode, String) {
+    pub(crate) fn response(self, model: &str, device_lost: &std::sync::atomic::AtomicBool) -> (axum::http::StatusCode, String) {
         use axum::http::StatusCode;
         match self {
             Self::Bad(e) => (StatusCode::BAD_REQUEST, e),

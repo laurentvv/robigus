@@ -6,7 +6,7 @@ pub mod tokenizer;
 
 pub use grammar::{JsonGrammar, ThinkingGovernor};
 pub use schema::SchemaGrammar;
-pub use template::{ChatMessage, TemplateFamily, ToolCallMsg};
+pub use template::{ChatMessage, SystemOneTemplate, TemplateFamily, ToolCallMsg};
 pub use tokenizer::{IncrementalDetokenizer, TokError, Tokenizer};
 
 #[cfg(test)]

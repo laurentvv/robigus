@@ -17,6 +17,14 @@
 | `--kv-pages N` | twice the context | Number of 16-token KV pages (shared by the prefix cache and concurrent requests). On Vulkan the pool is capped so that one KV buffer stays under 4 GiB (a larger buffer cannot be addressed and silently produces garbage), so the default of twice the context is reduced for large contexts on models with big KV per token (Qwen3-4B at 32k: 3185 pages instead of 4096). Also `ROBIGUS_KV_PAGES`. |
 | `--backend vk\|hip\|cpu` | `vk` | GPU backend: Vulkan, HIP (needs the ROCm runtime at run time), or the CPU fallback. |
 | `--api-key KEY` | — | Require this key on every endpoint except `/`, `/ui` and `/health`. Also `ROBIGUS_API_KEY`. |
+| `--admin-api-key KEY` | — | Separate key required for admin/destructive routes (`DELETE /v1/robigus/models/{id}`, model load/sleep, settings, HF downloads). Also `ROBIGUS_ADMIN_API_KEY`. |
+| `--allow-unauthenticated` | false | Explicitly allow binding to a non-loopback `--host` without `--api-key`. Also `ROBIGUS_ALLOW_UNAUTHENTICATED=1`. |
+| `--rate-limit-rpm N` | `120` | Per-IP requests-per-minute limit on costly non-inference endpoints (`0` disables rate limiting). Also `ROBIGUS_RATE_LIMIT_RPM`. |
+| `--route-timeout-seconds N` | `30` | Request timeout in seconds for fast non-streaming metadata/admin routes (`0` disables). Also `ROBIGUS_ROUTE_TIMEOUT_SECONDS`. |
+| `--queue-timeout-seconds N` | `300` | Max seconds a generation job may wait in the batch queue before starting (`0` disables). Also `ROBIGUS_QUEUE_TIMEOUT_SECONDS`. |
+| `--log-file PATH` | — | Append logs to this file in addition to stdout (rotates to `<file>.1` at `--log-max-bytes`). Also `ROBIGUS_LOG_FILE`. |
+| `--log-json` | false | Emit structured JSON logs instead of plain text. Also `ROBIGUS_LOG_JSON=1`. |
+| `--log-max-bytes N` | `20971520` | Max size in bytes of `--log-file` before rotating to `<file>.1` (`0` disables rotation). Also `ROBIGUS_LOG_MAX_BYTES`. |
 
 Logging uses `RUST_LOG` (e.g. `RUST_LOG=info`).
 
