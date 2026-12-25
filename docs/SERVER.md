@@ -22,6 +22,7 @@ All options and environment variables are listed in [CONFIGURATION.md](CONFIGURA
 | `POST` | `/v1/chat/completions` | OpenAI chat (streaming, tools, JSON mode, reasoning) |
 | `POST` | `/v1/completions` | OpenAI legacy completions (raw prompt, streaming) |
 | `POST` | `/v1/embeddings` | L2-normalised mean-pooled embeddings |
+| `POST` | `/v1/systemone` | TypeSafe-compatible System One decision models (`choice`, `score`, `noul`) over a shared `state` pass (Kev, Lev, OpenJev text) |
 | `POST` | `/v1/audio/transcriptions` | Speech to text with Qwen3-ASR (multipart `file` or a raw body; WAV, MP3, FLAC, Ogg Vorbis / Opus, M4A / AAC, ALAC, WebM); Gemma 4 takes audio in chat messages instead |
 | `POST` | `/v1/messages` | Anthropic Messages API (streaming, tools, thinking) |
 | `POST` | `/v1/messages/count_tokens` | Anthropic token counting |
@@ -91,6 +92,14 @@ alternatives, in the OpenAI `choices[].logprobs.content` shape. With `stream: tr
 empty `delta` and `logprobs.content`, sent as tokens are decoded (slightly ahead of the text a stop filter may
 hold back; on single-slot models all of them come once decoding ends). Speculative decoding is off for such a
 request.
+
+**Decision models (`POST /v1/systemone`).** Compatible with TypeSafe's System One API and llama.cpp PR `#29818`
+(`a4cb4c61`). Causal `qwen35`-based decision models (**Kev** 0.8B / 4B / 9B with pointer head `cls.output.*`,
+**Lev** with two-order `choice` debiasing and 9-level `noul` readout, and **OpenJev** text) evaluate all questions
+of a request in a single shared-`state` pass using paged KV and DeltaNet recurrent-state snapshots. The request body
+accepts `{state, questions}` (with optional `model`; when omitted, the resident decision model or the sole decision
+model in the catalog is used). Malformed requests return `400`; non-decision models or image inputs return `501`.
+Encoder-based `modern-bert` decision models (Julia-1, Laya) are not yet supported natively.
 
 **Bridged models** (llama.cpp): `stream: true` is relayed live from llama-server's own SSE, token by token.
 
