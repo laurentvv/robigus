@@ -31,7 +31,9 @@ impl VramFigures {
     /// does not always move its memory out in time, and the allocations that count on it are then refused), less what the
     /// process holds.
     pub fn by_budget(&self) -> u64 {
-        let share = self.budget.min(self.in_use.map_or(self.total, |u| self.total.saturating_sub(u.others)));
+        let share = self
+            .budget
+            .min(self.in_use.map_or(self.total, |u| self.total.saturating_sub(u.others)));
         share.saturating_sub(self.usage)
     }
 
@@ -119,9 +121,7 @@ pub(crate) fn dedicated_in_use(luid: [u8; 8]) -> Option<InUse> {
         }
         let all = sum(adapter, &luid).ok()??;
         // No instance yet: this process holds nothing.
-        let own = sum(process, &format!("pid_{}_{luid}", std::process::id()))
-            .ok()?
-            .unwrap_or(0);
+        let own = sum(process, &format!("pid_{}_{luid}", std::process::id())).ok()?.unwrap_or(0);
         Some(InUse {
             all,
             others: all.saturating_sub(own),
