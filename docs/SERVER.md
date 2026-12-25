@@ -233,8 +233,19 @@ loopback address (protection against DNS rebinding); cross-origin browser reques
 
 - `--api-key KEY` (or `ROBIGUS_API_KEY`) requires `Authorization: Bearer KEY` or `x-api-key: KEY` on
   every endpoint except `/`, `/ui` and `/health`.
-- Binding a non-loopback address (`--host 0.0.0.0`) or setting `ROBIGUS_ALLOW_REMOTE_HOST=1`
-  accepts other `Host` headers. Use an API key when the server is reachable from other machines.
+- `--admin-api-key ADMIN_KEY` (or `ROBIGUS_ADMIN_API_KEY`) isolates destructive/admin endpoints
+  (`DELETE /v1/robigus/models/{id}`, `POST /v1/robigus/models/{id}/load|sleep`,
+  `POST /v1/robigus/settings`, `POST /v1/robigus/hf/download`, and download control routes) from the
+  regular inference API key; clients calling those routes with only `--api-key` receive `403`.
+- Binding a non-loopback address (`--host 0.0.0.0`) refuses to start without `--api-key` unless
+  `--allow-unauthenticated` (`ROBIGUS_ALLOW_UNAUTHENTICATED=1`) is passed explicitly. Even in remote
+  mode, cross-origin browser requests whose `Origin` does not match `Host` are blocked (`403`).
+- In-memory per-IP rate limiting (`--rate-limit-rpm`, default `120`, `0` disables) guards costly
+  non-inference endpoints (`/v1/robigus/attachments`, `/v1/robigus/hf/*`, `/v1/robigus/documents/estimate`)
+  and throttles repeated `401` authentication failures (`429` with `Retry-After`).
+- `/ui` is served with a strict SHA-256 hash-based `Content-Security-Policy` (no `'unsafe-inline'`
+  scripts), `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`,
+  COOP/CORP `same-origin`, and `Permissions-Policy`.
 
 ## Monitoring
 
@@ -242,8 +253,15 @@ loopback address (protection against DNS rebinding); cross-origin browser reques
   (`q8`, `q8-gtt`, `mla-f16`, …), prefix-cache counters, VRAM / GTT use, GPU power and
   temperature. While a reply is being generated it answers immediately with the last snapshot and
   `"generating": true`.
-- `GET /metrics`: Prometheus counters (requests, generated tokens, prefix-cache hits) and GPU
-  gauges.
+- `GET /metrics`: Prometheus exposition format (`text/plain; version=0.0.4`) with `# HELP` / `# TYPE`,
+  inference counters (requests, generated tokens, prefix-cache hits), per-route HTTP status counters
+  (`robigus_http_requests_total`), latency histograms (`robigus_http_request_duration_seconds`,
+  `robigus_ttft_seconds` for p95/p99), and GPU gauges.
+- Structured request tracing: every response carries `x-request-id` (reusing a valid client header or
+  generating a UUID), HTTP requests are logged with route/status/duration, `--log-json` emits JSON
+  logs, and `--log-file` rotates automatically at `--log-max-bytes` (default 20 MiB).
+- HTTP responses (JSON/HTML/text) support gzip and Brotli compression (SSE streams stay uncompressed),
+  and content-addressed `/v1/robigus/attachments/{id}` responses carry `Cache-Control: private, max-age=31536000, immutable`.
 - `/ui`: a chat and dashboard page (dark and light themes follow the system setting; chats grouped by day, starter
   prompts, live GPU state, model load / sleep). The model is picked from the menu in the header (loaded model first, then
   grouped by family and sorted by size, with a search box for long lists, and an Unload button), which shows each

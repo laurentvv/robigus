@@ -56,6 +56,8 @@ pub struct AppState {
     pub(crate) templates: std::sync::RwLock<HashMap<String, ModelTemplate>>,
     pub(crate) active_max_ctx: AtomicU64,
     pub(crate) batcher: Arc<batch::BatchCoordinator>,
+    pub rate_limiter: RateLimiter,
+    pub http_metrics: HttpMetrics,
     pub(crate) bridges: Mutex<HashMap<String, LlamaBridgeHandle>>,
     pub(crate) next_bridge_port: AtomicU64,
     pub tokens_generated_total: AtomicU64,
@@ -486,9 +488,29 @@ impl AppState {
         Ok(found.into_iter().flatten().collect())
     }
 
-    /// Stops all llama-server bridge processes (called on shutdown: `AppState` itself is kept
-    /// alive by background tasks, so the handles' `Drop` would never run).
+    /// Stops all llama-server bridge processes and unloads the resident native model so the disk KV
+    /// prefix cache is persisted and GPU devices are released cleanly before exit.
     pub async fn shutdown(&self) {
+        let active_id = self
+            .active_meta
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|m| m.0.clone());
+        if let Some(id) = active_id {
+            tracing::info!(model = %id, "shutdown: unloading active native model");
+            self.sleep_model(&id).await;
+        }
+        // Drop any lingering ASR / vision / audio encoders that may outlive active_meta.
+        if let Some(old) = self.asr.lock().await.take() {
+            let _ = tokio::task::spawn_blocking(move || drop(old)).await;
+        }
+        if let Some(old) = self.vision.lock().await.take() {
+            let _ = tokio::task::spawn_blocking(move || drop(old)).await;
+        }
+        if let Some(old) = self.audio.lock().await.take() {
+            let _ = tokio::task::spawn_blocking(move || drop(old)).await;
+        }
         let handles: Vec<_> = self.bridges.lock().await.drain().map(|(_, h)| h).collect();
         let _ = tokio::task::spawn_blocking(move || {
             for mut h in handles {
@@ -517,6 +539,8 @@ impl AppState {
             compositor_headroom_bytes: 900 * 1024 * 1024,
             sleep_idle_seconds: sleep_secs,
         });
+        let rate_limiter = RateLimiter::new(cfg.rate_limit_rpm);
+        let http_metrics = HttpMetrics::new();
         let st = Arc::new(Self {
             cfg,
             catalog: std::sync::RwLock::new(Arc::new(catalog)),
@@ -539,6 +563,8 @@ impl AppState {
             templates: std::sync::RwLock::new(HashMap::new()),
             active_max_ctx: AtomicU64::new(0),
             batcher: Arc::new(batch::BatchCoordinator::new()),
+            rate_limiter,
+            http_metrics,
             bridges: Mutex::new(HashMap::new()),
             next_bridge_port: AtomicU64::new(39100),
             tokens_generated_total: AtomicU64::new(0),

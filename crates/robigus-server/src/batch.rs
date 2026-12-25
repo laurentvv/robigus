@@ -18,6 +18,9 @@ pub(crate) const TOKEN_CHANNEL_CAP: usize = 1 << 17;
 
 pub const MAX_BATCH_SLOTS: usize = 8;
 
+/// Error returned when a queued job waits longer than `ServerConfig::queue_timeout_seconds` before starting.
+pub(crate) const QUEUE_TIMEOUT_ERR: &str = "request timed out waiting in batch queue";
+
 pub struct BatchJob {
     pub model_id: String,
     pub greq: GenRequest,
@@ -38,7 +41,7 @@ fn prefill_chunk(native: usize) -> usize {
 }
 
 pub struct BatchCoordinator {
-    queue: Mutex<VecDeque<BatchJob>>,
+    queue: Mutex<VecDeque<(Instant, BatchJob)>>,
     /// Dropping the sender cancels this idle period, even if the timer has already fired.
     idle_timer: Mutex<Option<oneshot::Sender<()>>>,
     running: AtomicBool,
@@ -101,7 +104,7 @@ impl BatchCoordinator {
                 return;
             }
             self.cancel_idle_timer();
-            q.push_back(job);
+            q.push_back((Instant::now(), job));
         }
         if self
             .running
@@ -237,7 +240,7 @@ impl BatchCoordinator {
                 let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
                 q.pop_front()
             };
-            let Some(first_job) = first else {
+            let Some((enqueued_at, first_job)) = first else {
                 self.job_active.store(false, Ordering::Release);
                 self.schedule_idle_shrink(&st);
                 self.running.store(false, Ordering::Release);
@@ -258,6 +261,10 @@ impl BatchCoordinator {
             self.job_active.store(true, Ordering::Release);
             if first_job.done_tx.is_closed() {
                 continue; // the client gave up while the job was queued
+            }
+            if st.cfg.queue_timeout_seconds > 0 && enqueued_at.elapsed() >= std::time::Duration::from_secs(st.cfg.queue_timeout_seconds) {
+                let _ = first_job.done_tx.send(Err(QUEUE_TIMEOUT_ERR.into()));
+                continue;
             }
             let target_model = first_job.model_id.clone();
             // `ensure_native` releases the load lock before this thread takes the engine lock again, so
@@ -300,7 +307,7 @@ impl BatchCoordinator {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .iter()
-                    .any(|j| j.model_id == target_model);
+                    .any(|(_, j)| j.model_id == target_model);
             if !active.engine.supports_multi_slot() || alone || active.engine.needs_solo(&first_job.greq) {
                 let mut token_tx = first_job.token_tx;
                 let res = active.engine.generate(&first_job.greq, |_, piece| {
@@ -326,6 +333,7 @@ impl BatchCoordinator {
                     st.kv_radix_hits_total.fetch_add(gr.timings.cache_n as u64, Ordering::Relaxed);
                     st.prompt_tokens_total
                         .fetch_add((gr.timings.prompt_n + gr.timings.cache_n) as u64, Ordering::Relaxed);
+                    st.http_metrics.observe_ttft_ms(gr.timings.prompt_ms);
                 }
                 let lost = res.as_ref().err().is_some_and(|e| e.is_device_lost());
                 if let (Some(tx), Ok(gr)) = (&first_job.lp_tx, &res) {
@@ -382,15 +390,20 @@ impl BatchCoordinator {
                     let next_opt = {
                         let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
                         q.iter()
-                            .position(|j| j.model_id == target_model)
+                            .position(|(_, j)| j.model_id == target_model)
                             // A request that must run solo (an image on a hybrid model) waits at the head of the
                             // queue until the running slots finish, then runs on the single-request path.
-                            .filter(|&pos| !active.engine.needs_solo(&q[pos].greq))
-                            .and_then(|pos| q.remove(pos).map(|j| (pos, j)))
+                            .filter(|&pos| !active.engine.needs_solo(&q[pos].1.greq))
+                            .and_then(|pos| q.remove(pos).map(|(ts, j)| (pos, ts, j)))
                     };
-                    let Some((qpos, job)) = next_opt else { break };
+                    let Some((qpos, enq_ts, job)) = next_opt else { break };
                     if job.done_tx.is_closed() {
                         continue; // the client gave up while the job was queued
+                    }
+                    if st.cfg.queue_timeout_seconds > 0 && enq_ts.elapsed() >= std::time::Duration::from_secs(st.cfg.queue_timeout_seconds)
+                    {
+                        let _ = job.done_tx.send(Err(QUEUE_TIMEOUT_ERR.into()));
+                        continue;
                     }
                     let BatchJob {
                         model_id,
@@ -421,13 +434,16 @@ impl BatchCoordinator {
                                     let at = qpos.min(q.len());
                                     q.insert(
                                         at,
-                                        BatchJob {
-                                            model_id,
-                                            greq,
-                                            token_tx,
-                                            lp_tx,
-                                            done_tx,
-                                        },
+                                        (
+                                            enq_ts,
+                                            BatchJob {
+                                                model_id,
+                                                greq,
+                                                token_tx,
+                                                lp_tx,
+                                                done_tx,
+                                            },
+                                        ),
                                     );
                                 }
                                 busy_at = Some(live.len() + pending.len());
@@ -461,13 +477,16 @@ impl BatchCoordinator {
                                 let at = qpos.min(q.len());
                                 q.insert(
                                     at,
-                                    BatchJob {
-                                        model_id,
-                                        greq,
-                                        token_tx,
-                                        lp_tx,
-                                        done_tx,
-                                    },
+                                    (
+                                        enq_ts,
+                                        BatchJob {
+                                            model_id,
+                                            greq,
+                                            token_tx,
+                                            lp_tx,
+                                            done_tx,
+                                        },
+                                    ),
                                 );
                             }
                             busy_at = Some(live.len() + pending.len());
@@ -602,6 +621,7 @@ impl BatchCoordinator {
                                 st.kv_radix_hits_total.fetch_add(gr.timings.cache_n as u64, Ordering::Relaxed);
                                 st.prompt_tokens_total
                                     .fetch_add((gr.timings.prompt_n + gr.timings.cache_n) as u64, Ordering::Relaxed);
+                                st.http_metrics.observe_ttft_ms(gr.timings.prompt_ms);
                                 let _ = done_tx.send(Ok(gr));
                             } else {
                                 live.push(LiveJob {

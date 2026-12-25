@@ -42,8 +42,15 @@ try {
             @('-p', 'robigus-vk', '--lib', 'vram_usage'),
             @('-p', 'robigus-engine', '--lib', 'decision'),
             @('-p', 'robigus-engine', '--lib', 'exec::tests'),
-            @('-p', 'robigus-server', '--lib', 'loopback'),
-            @('-p', 'robigus-server', '--lib', 'ctx_tests')
+            @(
+                '-p', 'robigus-server', '--lib', '--',
+                '--skip', 'end_to_end_',
+                '--skip', 'slow_sse_',
+                '--skip', 'openai_seed_',
+                '--skip', 'openai_json_schema_',
+                '--skip', 'openai_logprobs',
+                '--skip', 'chat_with_images_'
+            )
         )
         foreach ($s in $suites) {
             Write-Host "==> cargo test $($profile -join ' ') $($s -join ' ')"

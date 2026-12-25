@@ -1,19 +1,63 @@
 //! Web UI, health, status / events, model load / sleep, metrics and model list.
 use crate::*;
 use axum::extract::{Path as AxPath, State};
-use axum::http::StatusCode;
+use axum::http::{header, HeaderName, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::Json;
+use base64::Engine as _;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::convert::Infallible;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
-pub(crate) async fn ui_page() -> Html<&'static str> {
-    Html(include_str!("../ui.html"))
+const UI_HTML: &str = include_str!("../ui.html");
+
+/// Strict hash-based CSP for the embedded single-page UI (zero `'unsafe-inline'` for scripts).
+fn ui_csp() -> &'static str {
+    static CSP: OnceLock<String> = OnceLock::new();
+    CSP.get_or_init(|| {
+        let script_src = UI_HTML
+            .split_once("<script>")
+            .and_then(|(_, rest)| rest.split_once("</script>"))
+            .map(|(body, _)| {
+                let digest = Sha256::digest(body.as_bytes());
+                let b64 = base64::engine::general_purpose::STANDARD.encode(digest);
+                format!("'sha256-{b64}'")
+            })
+            .unwrap_or_else(|| "'self'".to_string());
+        format!(
+            "default-src 'self'; script-src {script_src}; style-src 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+        )
+    })
+}
+
+pub(crate) async fn ui_page() -> Response {
+    let mut resp = Html(UI_HTML).into_response();
+    let h = resp.headers_mut();
+    if let Ok(v) = HeaderValue::from_str(ui_csp()) {
+        h.insert(header::CONTENT_SECURITY_POLICY, v);
+    }
+    h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    h.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    h.insert(
+        HeaderName::from_static("cross-origin-opener-policy"),
+        HeaderValue::from_static("same-origin"),
+    );
+    h.insert(
+        HeaderName::from_static("cross-origin-resource-policy"),
+        HeaderValue::from_static("same-origin"),
+    );
+    h.insert(
+        HeaderName::from_static("permissions-policy"),
+        HeaderValue::from_static("camera=(), geolocation=(), microphone=(self)"),
+    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    resp
 }
 
 /// `GET /health`: `gpu` is amdgpu's telemetry (Linux) or, where the OS has none (Windows), the name of the card in use;
@@ -218,22 +262,10 @@ pub(crate) async fn robigus_doc_estimate(State(st): State<Arc<AppState>>, Json(r
     .into_response()
 }
 
-pub(crate) async fn metrics(State(st): State<Arc<AppState>>) -> String {
+pub(crate) async fn metrics(State(st): State<Arc<AppState>>) -> Response {
     let snap = st.status_snapshot().await;
-    let mut s = String::new();
-    if let Some(g) = snap.gpu {
-        s.push_str(&format!("robigus_gpu_vram_used_bytes {}\n", g.vram_used_bytes));
-        s.push_str(&format!("robigus_gpu_vram_total_bytes {}\n", g.vram_total_bytes));
-        s.push_str(&format!("robigus_gpu_gtt_used_bytes {}\n", g.gtt_used_bytes));
-        s.push_str(&format!("robigus_gpu_power_watts {:.3}\n", g.power_watts));
-        s.push_str(&format!("robigus_gpu_temp_celsius {:.2}\n", g.temp_celsius));
-        s.push_str(&format!("robigus_gpu_busy_percent {}\n", g.gpu_busy_percent));
-    }
-    s.push_str(&format!("robigus_tokens_generated_total {}\n", snap.tokens_generated_total));
-    s.push_str(&format!("robigus_kv_radix_hits_total {}\n", snap.kv_radix_hits_total));
-    s.push_str(&format!("robigus_prompt_tokens_total {}\n", snap.prompt_tokens_total));
-    s.push_str(&format!("robigus_requests_total {}\n", snap.requests_total));
-    s
+    let body = st.http_metrics.render_prometheus(&snap);
+    ([(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")], body).into_response()
 }
 
 pub(crate) async fn list_models(State(st): State<Arc<AppState>>) -> Json<Value> {

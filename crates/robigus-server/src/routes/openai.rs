@@ -786,6 +786,7 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
                 tools::finish_forced_call(&mut r, internal_stop);
                 results.push(r)
             }
+            Ok(Err(e)) if e == batch::QUEUE_TIMEOUT_ERR => return oai_error(StatusCode::GATEWAY_TIMEOUT, e),
             Ok(Err(e)) => return oai_error(StatusCode::INTERNAL_SERVER_ERROR, e),
             Err(e) => return oai_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
         }
@@ -1004,6 +1005,7 @@ pub(crate) async fn completions(State(st): State<Arc<AppState>>, Json(req): Json
             "timings": gr.timings
         }))
         .into_response(),
+        Ok(Err(e)) if e == batch::QUEUE_TIMEOUT_ERR => oai_error(StatusCode::GATEWAY_TIMEOUT, e),
         Ok(Err(e)) => oai_error(StatusCode::INTERNAL_SERVER_ERROR, e),
         Err(e) => oai_error(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
