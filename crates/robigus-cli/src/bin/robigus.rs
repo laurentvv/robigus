@@ -123,8 +123,12 @@ enum Cmd {
     Tokenize {
         #[arg(long)]
         model: PathBuf,
+        /// The text to tokenize
         #[arg(long)]
-        text: String,
+        text: Option<String>,
+        /// A UTF-8 file whose whole content is tokenized (like `llama-tokenize -f`)
+        #[arg(long)]
+        file: Option<PathBuf>,
     },
     /// Verify native Qwen3.5/RVN NextN MTP draft head predictions against main trunk
     MtpTest {
@@ -264,6 +268,23 @@ fn top_k_str(logits: &[f32], tok: &robigus_tok::Tokenizer, k: usize) -> String {
         .map(|(i, v)| format!("{i}({:?}:{v:.2})", tok.token_text(i as u32).unwrap_or("?")))
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// The positions of the two best logits, best first.
+fn top2(logits: &[f32]) -> (usize, usize) {
+    if logits.len() < 2 {
+        return (0, 0);
+    }
+    let (mut b0, mut b1) = if logits[1] > logits[0] { (1, 0) } else { (0, 1) };
+    for (i, &v) in logits.iter().enumerate().skip(2) {
+        if v > logits[b0] {
+            b1 = b0;
+            b0 = i;
+        } else if v > logits[b1] {
+            b1 = i;
+        }
+    }
+    (b0, b1)
 }
 
 fn main() -> Result<()> {
@@ -546,9 +567,14 @@ async fn async_main(cli: Cli) -> Result<()> {
             let dir = models_dir.unwrap_or_else(default_models_dir);
             tokio::task::spawn_blocking(move || assess::run(&model, &dir, bk, ctx, vram, json)).await??;
         }
-        Cmd::Tokenize { model, text } => {
+        Cmd::Tokenize { model, text, file } => {
             let g = robigus_gguf::GgufFile::open(&model)?;
             let tok = robigus_tok::Tokenizer::from_gguf(&g)?;
+            let text = match (text, file) {
+                (Some(t), _) => t,
+                (None, Some(f)) => std::fs::read_to_string(&f).map_err(|e| anyhow::anyhow!("cannot read {}: {e}", f.display()))?,
+                (None, None) => anyhow::bail!("tokenize takes --text TEXT or --file FILE"),
+            };
             println!("{:?}", tok.encode(&text, true, true));
         }
         Cmd::ParityTest {
@@ -603,6 +629,35 @@ async fn async_main(cli: Cli) -> Result<()> {
                     // Without this check a CPU regression passed whenever Vulkan matched the reference.
                     if cos_cpu_ref <= min_cos_ref {
                         failures.push(format!("CPU vs libllama cosine similarity too low: {cos_cpu_ref}"));
+                    }
+                    // Greedy top-1 must agree with the oracle. A near-tie is allowed: when our token is the
+                    // oracle's second and its own top two logits are closer than the gap below, the run passes
+                    // and says so (llama.blood's greedy tie rule; cosine cannot say which token wins a near-tie).
+                    const TIE_GAP: f32 = 0.03;
+                    let top1_verdict = |ours: &[f32], name: &str| -> Option<String> {
+                        let (r0, r1) = top2(&l_ref);
+                        let (o0, _) = top2(ours);
+                        if o0 == r0 {
+                            return None;
+                        }
+                        let gap = l_ref[r0] - l_ref[r1];
+                        if gap < TIE_GAP && o0 == r1 {
+                            println!(
+                                "  {name} near-tie: oracle {r0} ({:.4}), ours {o0} = second ({:.4}), gap {gap:.4}",
+                                l_ref[r0], l_ref[r1]
+                            );
+                            return None;
+                        }
+                        Some(format!(
+                            "{name} top-1 differs: oracle {r0} ({:.4}), ours {o0} ({:.4}), second {r1} ({:.4}), gap {gap:.4}",
+                            l_ref[r0], ours[o0], l_ref[r1]
+                        ))
+                    };
+                    if let Some(e) = top1_verdict(&l_vk, "Vulkan") {
+                        failures.push(e);
+                    }
+                    if let Some(e) = top1_verdict(&l_cpu, "CPU") {
+                        failures.push(e);
                     }
                 }
                 Err(e) => println!("libllama oracle skipped: {e}"),
@@ -890,10 +945,6 @@ async fn async_main(cli: Cli) -> Result<()> {
             if entries.is_empty() {
                 anyhow::bail!("no matching native GGUF models found");
             }
-            // Deterministic prompt (~prompt_tokens tokens)
-            let count_n = (prompt_tokens / 3).max(16);
-            let nums: Vec<String> = (1..=count_n).map(|i| i.to_string()).collect();
-            let prompt = format!("Counting: {},", nums.join(", "));
 
             println!("| Model | Arch | Size | Load (ms) | Prefill (tok/s) | Decode (tok/s) | MTP |");
             println!("|---|---|---:|---:|---:|---:|---|");
@@ -928,6 +979,29 @@ async fn async_main(cli: Cli) -> Result<()> {
                         continue;
                     }
                 };
+                // Smallest "Counting: 1, 2, ..." prompt that reaches `prompt_tokens` tokens with this model's
+                // tokenizer (a binary search on the digit count, as llama.blood's bench builds its prompts):
+                // prefill speed then compares with `llama-bench -p N` on the same input. The timing still uses
+                // the real count, so an exact miss costs nothing.
+                let mk_prompt = |n: usize| {
+                    let nums: Vec<String> = (1..=n.max(1)).map(|i| i.to_string()).collect();
+                    format!("Counting: {},", nums.join(", "))
+                };
+                let tokens_in = |n: usize| eng.tokenizer.encode(&mk_prompt(n), true, false).len();
+                let (mut lo, mut hi) = (1usize, (prompt_tokens / 3).max(16));
+                while tokens_in(hi) < prompt_tokens {
+                    lo = hi;
+                    hi *= 2;
+                }
+                while lo < hi {
+                    let mid = (lo + hi) / 2;
+                    if tokens_in(mid) >= prompt_tokens {
+                        hi = mid;
+                    } else {
+                        lo = mid + 1;
+                    }
+                }
+                let prompt = mk_prompt(hi);
                 let gr = eng.generate(
                     &GenRequest {
                         prompt: prompt.as_str().into(),

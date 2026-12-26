@@ -86,8 +86,10 @@ validation layer) after changing pipelines, push constants or synchronization.
 
 ## Checks before a commit
 
-There is no hosted CI: checks run locally. Besides the CPU tests and the server's loopback tests
-(`cargo test -p robigus-server --lib loopback`), run clippy with warnings as errors:
+There is no hosted CI: checks run locally. `scripts/check.ps1` (Windows) or the same cargo calls by hand; with `-Gpu` it
+first refuses to start while the GPU is busy (an llama / robigus process, VRAM in use, engine load — the Windows
+counter equivalent of `ci/nightly_gpu_check.sh`'s sysfs guards; `-Force` overrides). Besides the CPU tests and the
+server's loopback tests (`cargo test -p robigus-server --lib loopback`), run clippy with warnings as errors:
 
 ```bash
 cargo clippy --workspace --all-targets -- -A clippy::too_many_arguments \
@@ -112,9 +114,20 @@ Add a line to PERFORMANCE.md for every experiment, including the ones that did n
 
 ## Comparing tokenization with llama.cpp
 
+Two checks cover the tokenizers, so a prompt that splits differently never reaches the engines:
+
+- **Reference files** (offline, part of `cargo test -p robigus-tok`): a llama.cpp checkout carries
+  `models/ggml-vocab-<family>.gguf.inp/.out` — the prompts and expected ids of its `test-tokenizer-0`.
+  `tests/llama_vocab_golden.rs` reads them from `ROBIGUS_TOK_GOLDEN_DIR` (else `$LLAMA_CPP_DIR/models`,
+  else `~/llama.cpp/models`) and skips when they are missing. Families must match llama.cpp id for id;
+  the two documented gaps (`falcon`, `mpt`) are listed in the test, and any *other* family that
+  loads and differs fails.
+- **Live differential**: with a real model file, tokenize random text slices with both tools and diff
+  the ids (the pattern of llama.blood's `check_tokenizer.py`):
+
 ```bash
-ROBIGUS_TOK_MODEL=~/models/Qwen3.5-4B-Q4_K_M.gguf ROBIGUS_TOK_TEXT="नमस्ते दुनिया" \
-  cargo test --release -p robigus-tok print_ids -- --ignored --nocapture
+cargo build -p robigus-cli --bin robigus
+python ci/tok_diff.py ~/models/Qwen3.5-4B-Q4_K_M.gguf --llama-tokenize ~/llama.cpp/llama-tokenize
 ~/llama.cpp/build/bin/llama-tokenize -m ~/models/Qwen3.5-4B-Q4_K_M.gguf -p "नमस्ते दुनिया" --ids --no-bos --log-disable
 ```
 
