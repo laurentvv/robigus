@@ -54,8 +54,12 @@ pub struct Tokenizer {
     /// MiniCPM5 splits digit groups off first and runs the word regex on what lies between, so whitespace right
     /// before a digit ends its piece and `\s+(?!\S)` keeps all of it.
     digits_first: bool,
-    /// The original GPT-2 word regex (`pre_tokenize_gpt2`), which Granite's vocabulary uses.
+    /// The original GPT-2 word regex (`pre_tokenize_gpt2`), as llama.cpp runs it for its `gpt-2`, `mpt`, `olmo`,
+    /// `jais`, `trillion` and `granite-docling` vocabularies.
     gpt2_pre: bool,
+    /// Those vocabularies whose `\p{N}` pass comes first (`starcoder`, `refact`, `command-r`, `smollm`, `exaone`,
+    /// `minerva-7b`, `codeshell`, `mellum2` in llama.cpp): every digit is a piece of its own, without a leading space.
+    single_digits: bool,
     /// Pre-tokenizer letter class is `[\p{L}\p{M}]` (llama.cpp's `qwen35`), else `\p{L}`.
     marks_are_letters: bool,
     chat_template: Option<String>,
@@ -331,7 +335,11 @@ impl Tokenizer {
             ignore_merges,
             spm_prepend_first,
             digits_first,
-            gpt2_pre: pre == "granite-docling",
+            gpt2_pre: matches!(pre, "gpt-2" | "mpt" | "olmo" | "jais" | "trillion" | "granite-docling"),
+            single_digits: matches!(
+                pre,
+                "starcoder" | "refact" | "command-r" | "smollm" | "exaone" | "minerva-7b" | "codeshell" | "mellum2"
+            ),
             marks_are_letters,
             chat_template,
             bytes_table: std::sync::OnceLock::new(),
@@ -714,8 +722,8 @@ impl Tokenizer {
         let mut heap: BinaryHeap<Cand> = BinaryHeap::new();
         let pre = if let Some(c) = self.cased {
             pre_tokenize_cased(text, c)
-        } else if self.gpt2_pre {
-            pre_tokenize_gpt2(text)
+        } else if self.gpt2_pre || self.single_digits {
+            pre_tokenize_gpt2(text, self.single_digits)
         } else {
             pre_tokenize_bpe(text, self.llama3_pre, self.marks_are_letters, self.digits_first)
         };
@@ -1209,8 +1217,9 @@ fn pre_tokenize_bpe(text: &str, llama3: bool, marks_are_letters: bool, digits_fi
 }
 
 /// GPT-2's pre-tokenizer: `'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)`, where whitespace the
-/// regex leaves out is a piece of its own.
-fn pre_tokenize_gpt2(text: &str) -> Vec<(usize, usize)> {
+/// regex leaves out is a piece of its own. With `single_digits`, a `\p{N}` pass ran before it (the `starcoder`
+/// pre-tokenizer): a digit never shares a piece, not even with the space before it.
+fn pre_tokenize_gpt2(text: &str, single_digits: bool) -> Vec<(usize, usize)> {
     #[derive(PartialEq, Clone, Copy)]
     enum Class {
         Letter,
@@ -1237,9 +1246,18 @@ fn pre_tokenize_gpt2(text: &str) -> Vec<(usize, usize)> {
         let len = if let Some(c) = contraction {
             c.len()
         } else if let Some(k) = after.filter(|&k| k != Class::Space) {
-            1 + run(&rest[1..], k)
+            if single_digits && k == Class::Number {
+                1
+            } else {
+                1 + run(&rest[1..], k)
+            }
         } else if class(first) != Class::Space {
-            run(rest, class(first))
+            let k = class(first);
+            if single_digits && k == Class::Number {
+                first.len_utf8()
+            } else {
+                run(rest, k)
+            }
         } else {
             let all = run(rest, Class::Space);
             let last = rest[..all].chars().next_back().map_or(0, char::len_utf8);
@@ -1352,11 +1370,26 @@ mod tekken_tests {
     #[test]
     fn gpt2_pieces_follow_the_original_regex() {
         let text = "I'll DON'T  go\n\n  12345 (a+b)\n\tx  ";
-        let pieces: Vec<&str> = super::pre_tokenize_gpt2(text).into_iter().map(|(s, e)| &text[s..e]).collect();
+        let pieces: Vec<&str> = super::pre_tokenize_gpt2(text, false)
+            .into_iter()
+            .map(|(s, e)| &text[s..e])
+            .collect();
         let want = [
             "I", "'ll", " DON", "'", "T", " ", " go", "\n\n ", " 12345", " (", "a", "+", "b", ")", "\n", "\t", "x", "  ",
         ];
         assert_eq!(pieces, want);
+    }
+
+    // StarCoder's pre-tokenizer: the GPT-2 regex after a `\p{N}` pass, so each digit stands alone (checked against
+    // llama.cpp's ggml-vocab-starcoder / refact / command-r reference files in tests/llama_vocab_golden.rs).
+    #[test]
+    fn starcoder_pieces_are_gpt2_with_single_digits() {
+        let text = "ied 4 ½ months 33 12345 (a+b)";
+        let pieces: Vec<&str> = super::pre_tokenize_gpt2(text, true).into_iter().map(|(s, e)| &text[s..e]).collect();
+        assert_eq!(
+            pieces,
+            ["ied", " ", "4", " ", "½", " months", " ", "3", "3", " ", "1", "2", "3", "4", "5", " (", "a", "+", "b", ")"]
+        );
     }
 
     // MiniCPM5 splits digits off first, so the whitespace before a digit stays one piece.
