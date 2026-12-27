@@ -193,6 +193,14 @@ robigus connect opencode                  # OpenCode
 robigus connect pi                        # Pi
 ```
 
+`robigus launch` does the same and then runs the agent in this terminal, starting a private robigusd when none is
+answering and stopping it again when the agent exits (arguments after `--` go to the agent):
+
+```bash
+robigus launch claude --model Qwen3-4B
+robigus launch opencode -- --continue
+```
+
 ## Status and limits
 
 - Robigus is developed and tested on one PC. Other Vulkan 1.4 GPUs with `shaderFloat16`, `shaderInt8` and 8-bit storage

@@ -38,6 +38,8 @@ mod chat;
 mod connect;
 #[path = "../hf.rs"]
 mod hf;
+#[path = "../launch.rs"]
+mod launch;
 #[path = "../top.rs"]
 mod top;
 
@@ -257,6 +259,37 @@ enum Cmd {
         /// Models folder to list when robigusd is not running
         #[arg(long, env = "ROBIGUS_MODELS_DIR")]
         models_dir: Option<PathBuf>,
+    },
+    /// Configure a coding agent for robigusd and run it in this terminal (starts a private robigusd when none is
+    /// running; it stops again when the tool exits)
+    Launch {
+        /// The agent to run
+        #[arg(value_enum)]
+        tool: connect::Tool,
+        /// Model id (or a unique part of it). Default: the model robigusd has loaded, else the only one available
+        #[arg(long)]
+        model: Option<String>,
+        /// Address of robigusd
+        #[arg(long, default_value = "127.0.0.1:8090")]
+        addr: String,
+        /// API key of an robigusd started with --api-key
+        #[arg(long, env = "ROBIGUS_API_KEY", hide_env_values = true)]
+        api_key: Option<String>,
+        /// Context window to list for models that are not loaded yet (default: 131072 for Qwen4, 32768 for others)
+        #[arg(long)]
+        context: Option<u64>,
+        /// Claude Code: write ~/.claude/settings.json (every project) instead of ./.claude/settings.local.json
+        #[arg(long)]
+        global: bool,
+        /// Run this binary instead of looking the tool up on PATH
+        #[arg(long)]
+        binary: Option<PathBuf>,
+        /// Models folder to list when robigusd is not running
+        #[arg(long, env = "ROBIGUS_MODELS_DIR")]
+        models_dir: Option<PathBuf>,
+        /// Arguments passed to the tool, after `--`
+        #[arg(last = true)]
+        args: Vec<String>,
     },
 }
 
@@ -1097,6 +1130,34 @@ async fn async_main(cli: Cli) -> Result<()> {
                     dry_run,
                     remove,
                     models_dir,
+                })
+            })
+            .await??;
+        }
+        Cmd::Launch {
+            tool,
+            model,
+            addr,
+            api_key,
+            context,
+            global,
+            binary,
+            models_dir,
+            args,
+        } => {
+            let models_dir = models_dir.unwrap_or_else(default_models_dir);
+            // ureq is blocking; keep it off the async runtime's worker threads.
+            tokio::task::spawn_blocking(move || {
+                launch::run(launch::LaunchOpts {
+                    tool,
+                    model,
+                    addr,
+                    api_key,
+                    context,
+                    global,
+                    models_dir,
+                    binary,
+                    args,
                 })
             })
             .await??;

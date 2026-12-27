@@ -3,7 +3,7 @@
 //! Every write keeps a one-time backup of the file as it was before Robigus first touched it (`<file>.robigus-backup`),
 //! only adds or updates Robigus's own entries, and `--remove` takes them out again. `--dry-run` prints the result instead.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -350,7 +350,8 @@ fn opencode_path() -> Result<PathBuf> {
     };
     let json = dir.join("opencode.json");
     let jsonc = dir.join("opencode.jsonc");
-    // Prefer the plain JSON file; a .jsonc one is used only when it is the only file (comments are not kept).
+    // Prefer the plain JSON file; a .jsonc one is used only when it is the only file (its comments parse, but are
+    // not kept on write).
     Ok(if !json.exists() && jsonc.exists() { jsonc } else { json })
 }
 
@@ -364,6 +365,16 @@ fn pi_path() -> Result<PathBuf> {
 
 /// The file's JSON (an empty object when it does not exist or is empty).
 fn read_json(path: &Path) -> Result<Value> {
+    parse_config(path, false)
+}
+
+/// `read_json`, also taking JSONC (comments and trailing commas): OpenCode's config is freely written with them.
+/// The comments themselves are dropped when the file is written back; the one-time backup keeps the original.
+fn read_jsonc(path: &Path) -> Result<Value> {
+    parse_config(path, true)
+}
+
+fn parse_config(path: &Path, jsonc: bool) -> Result<Value> {
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(json!({})),
@@ -372,16 +383,99 @@ fn read_json(path: &Path) -> Result<Value> {
     if text.trim().is_empty() {
         return Ok(json!({}));
     }
-    let v: Value = serde_json::from_str(&text).with_context(|| {
-        format!(
-            "{} is not plain JSON (comments or trailing commas?); edit it by hand or run with --dry-run to see the entries",
-            path.display()
-        )
-    })?;
+    let v = match serde_json::from_str::<Value>(&text) {
+        Ok(v) => v,
+        Err(e) if jsonc => serde_json::from_str(&strip_jsonc(&text)).with_context(|| {
+            format!(
+                "{} is not JSON even with comments and trailing commas stripped (parse error: {e}); edit it by hand or \
+                 run with --dry-run to see the entries",
+                path.display()
+            )
+        })?,
+        Err(_) => {
+            return Err(anyhow!(
+                "{} is not plain JSON (comments or trailing commas?); edit it by hand or run with --dry-run to see the entries",
+                path.display()
+            ))
+        }
+    };
     if !v.is_object() {
         bail!("{} does not hold a JSON object", path.display());
     }
     Ok(v)
+}
+
+/// Strips `//` and `/* */` comments and trailing commas from JSONC text, touching nothing inside string literals
+/// (an `//` there, or an escaped quote, is content). Everything else, including formatting, passes through.
+fn strip_jsonc(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    let mut in_string = false;
+    let mut escaped = false;
+    // Position in `out` of a comma whose fate (real separator, or dropped as trailing) is still open.
+    let mut pending_comma: Option<usize> = None;
+    while let Some(c) = chars.next() {
+        if in_string {
+            out.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match c {
+            '"' => {
+                if pending_comma.take().is_some() {
+                    out.push(',');
+                }
+                in_string = true;
+                out.push(c);
+            }
+            '/' if chars.peek() == Some(&'/') => {
+                chars.next();
+                for c in chars.by_ref() {
+                    if c == '\n' {
+                        out.push('\n');
+                        break;
+                    }
+                }
+            }
+            '/' if chars.peek() == Some(&'*') => {
+                chars.next();
+                while let Some(c) = chars.next() {
+                    if c == '*' && chars.peek() == Some(&'/') {
+                        chars.next();
+                        break;
+                    }
+                }
+            }
+            ',' => {
+                if let Some(pos) = pending_comma {
+                    out.insert(pos, ',');
+                }
+                pending_comma = Some(out.len());
+            }
+            '}' | ']' => {
+                pending_comma = None;
+                out.push(c);
+            }
+            c if c.is_whitespace() => out.push(c),
+            c => {
+                if pending_comma.take().is_some() {
+                    out.push(',');
+                }
+                out.push(c);
+            }
+        }
+    }
+    // A comma still pending at the end is not a trailing comma (invalid JSONC anyway); keep it.
+    if pending_comma.is_some() {
+        out.push(',');
+    }
+    out
 }
 
 fn backup_path(path: &Path) -> PathBuf {
@@ -479,7 +573,7 @@ pub fn run(o: ConnectOpts) -> Result<()> {
             }
             Tool::Opencode => {
                 let path = opencode_path()?;
-                let mut v = read_json(&path)?;
+                let mut v = read_jsonc(&path)?;
                 let changed = opencode_remove(&mut v);
                 if changed {
                     write_removed(&path, &v, o.dry_run)?;
@@ -568,7 +662,10 @@ pub fn run(o: ConnectOpts) -> Result<()> {
         Tool::Opencode | Tool::Pi => {
             let entries: Vec<(String, u64)> = models.iter().map(|m| (m.id.clone(), ctx_of(m, o.context))).collect();
             let path = if o.tool == Tool::Opencode { opencode_path()? } else { pi_path()? };
-            let mut v = read_json(&path)?;
+            let mut v = match o.tool {
+                Tool::Opencode => read_jsonc(&path)?,
+                _ => read_json(&path)?,
+            };
             if o.tool == Tool::Opencode {
                 // Change the user's default model only when one was asked for.
                 let default = o.model.as_ref().and(picked).map(|m| m.id.as_str());
@@ -757,6 +854,48 @@ mod tests {
         assert!(!path.exists(), "a config only Robigus used is deleted");
         std::fs::write(&path, "{ // comment\n}").unwrap();
         assert!(read_json(&path).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strip_jsonc_leaves_strings_alone_and_drops_comments_and_trailing_commas() {
+        // Comments go, everything else passes through (a held comma is re-emitted right before the next token, so
+        // compact input keeps its exact shape).
+        assert_eq!(super::strip_jsonc("{\"a\":1,/*c*/\"b\":[2,3,]}"), "{\"a\":1,\"b\":[2,3]}");
+        // A comma in front of only a comment and the bracket is a trailing one: it goes too.
+        assert_eq!(super::strip_jsonc("[1,2,// tail\n]"), "[1,2\n]");
+        assert_eq!(super::strip_jsonc("{\"x\":[1,],/* c */\"y\":\"z\"}"), "{\"x\":[1],\"y\":\"z\"}");
+        // A `//` inside a string (even one holding an escaped quote) is content, as are `,` and `/* */` there.
+        assert_eq!(
+            super::strip_jsonc(r#"{"u":"https://x","s":"a,b // not one \" /* neither */ "}"#),
+            r#"{"u":"https://x","s":"a,b // not one \" /* neither */ "}"#
+        );
+        // Spaced input keeps its meaning: every variant parses to the same value.
+        let v: Value = serde_json::from_str(&super::strip_jsonc(
+            "{\n// a note\n\"a\": 1, /* block\ncomment */\n\"b\": [2, 3,],\n}",
+        ))
+        .unwrap();
+        assert_eq!(v, json!({"a": 1, "b": [2, 3]}));
+    }
+
+    #[test]
+    fn read_jsonc_takes_a_commented_opencode_file_and_read_json_still_refuses_one() {
+        // A different folder from the other tests: cargo runs them in parallel, and they delete theirs.
+        let dir = std::env::temp_dir().join(format!("robigus-connect-jsonc-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("opencode.jsonc");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            &path,
+            "{\n  // OpenCode config\n  \"theme\": \"dark\", /* keep */\n  \"model\": \"robigus/Qwen3-4B\",\n}",
+        )
+        .unwrap();
+        let v = read_jsonc(&path).unwrap();
+        assert_eq!(v, json!({"theme": "dark", "model": "robigus/Qwen3-4B"}));
+        assert!(read_json(&path).is_err(), "plain JSON readers still refuse comments");
+        // Broken JSONC reports the strip, not a bare parse error.
+        std::fs::write(&path, "{ not json at all }").unwrap();
+        assert!(read_jsonc(&path).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

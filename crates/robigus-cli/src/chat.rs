@@ -115,7 +115,7 @@ fn install_sigint() {
 fn install_sigint() {}
 
 /// A server we started ourselves; killed when the chat ends.
-struct Spawned(Child);
+pub(crate) struct Spawned(pub(crate) Child);
 impl Drop for Spawned {
     fn drop(&mut self) {
         SERVER_PID.store(0, Ordering::SeqCst);
@@ -132,7 +132,7 @@ fn get(agent: &ureq::Agent, base: &str, path: &str, key: &Option<String>) -> Res
     Ok(r.call()?)
 }
 
-fn healthy(agent: &ureq::Agent, base: &str) -> bool {
+pub(crate) fn healthy(agent: &ureq::Agent, base: &str) -> bool {
     agent
         .get(&format!("{base}/health"))
         .call()
@@ -140,7 +140,7 @@ fn healthy(agent: &ureq::Agent, base: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn start_server(opts: &ChatOpts, port: &str) -> Result<Spawned> {
+pub(crate) fn start_server(opts: &ChatOpts, port: &str) -> Result<Spawned> {
     let exe = std::env::current_exe()
         .ok()
         .map(|p| p.with_file_name(format!("robigusd{}", std::env::consts::EXE_SUFFIX)));
