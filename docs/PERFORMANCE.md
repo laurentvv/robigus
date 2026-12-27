@@ -406,3 +406,14 @@ dot product, `__syncthreads` barrier) when the device is gfx11 or gfx12; all fiv
 gfx1201. It has not been run on that hardware, so performance and numerics there are unverified.
 It is a source substitution and not an `#if` in the prelude on purpose: any change to the shared prelude text, even
 15 comment lines, cost RDNA2 dense decode 1.7% (110.2 -> 108.3 tok/s on Qwen3-4B). Keep RDNA2 source byte-identical.
+
+## ROBIGUS_MTP_CACHE_BACKOFF (opt-in speculative backoff by expert-cache pressure, 2026-12-27)
+Eight runs of Qwen4-35B-A3B-Uncensored-AD-IQ4_XS on the RX 6950 XT (desktop active): the guard never armed, and
+stayed within noise when on (26.7 vs 28.2 tok/s counting, 46.0 vs 46.8 bench). Why: with a pinned expert VRAM
+budget (1500/3000 MB) the qwen4exp planner allocates no expert cache at all (0 cached experts, decode 20.7-27.8);
+unpinned at 8.5k ctx the plan gives 93 cached experts/layer and 117 tok/s; pinning 6000 MB leaves 21/layer
+(46-47 tok/s) where digit-recycling counting text keeps the hit rate above the arm threshold (>= 16 misses at a
+> 50% miss rate in one verify window) and the acceptance EMA only probes multi-draft (192 drafted / 300 tok).
+The counting collapse 74 -> 22 tok/s is the PLE n-gram disk reads, identical with the guard on and off. Readback
+cost when armed but silent: ~1-5%, within noise. Retry on the models with a real miss rate (Qwen3-30B-A3B,
+Gemma 4 26B-A4B: 17-33% measured), none present on this machine.

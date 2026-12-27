@@ -401,16 +401,61 @@ impl ImageFailure {
     }
 }
 
+/// Cache key of one image for one model and the token cap the encode actually used (a video-memory downgrade
+/// encodes a smaller grid than the configured limit, and its embeddings must not serve for a full-size request).
+pub(crate) fn image_key(model: &str, max_tokens: usize, bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(model.as_bytes());
+    h.update(max_tokens.to_le_bytes());
+    h.update(bytes);
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Recent encoder outputs by image content, so a multi-turn chat does not re-encode the same picture. Bounded: a
+/// few recent pictures are enough for a conversation, and the embeddings of big images are tens of MB. A lookup
+/// refreshes recency (LRU), so a picture a conversation keeps re-sending is not dropped for newer ones. Lives
+/// beside the encoder: a model change drops it (another model's embeddings of the same picture differ).
+pub(crate) struct ImageCache {
+    entries: Vec<(String, std::sync::Arc<robigus_engine::vision::VisionEmbeds>)>,
+}
+
+impl ImageCache {
+    const CAP: usize = 4;
+
+    pub(crate) fn new() -> Self {
+        Self { entries: Vec::new() }
+    }
+
+    /// The embeddings for `key`, moved to the most recent position.
+    pub(crate) fn get(&mut self, key: &str) -> Option<std::sync::Arc<robigus_engine::vision::VisionEmbeds>> {
+        let i = self.entries.iter().position(|(k, _)| k == key)?;
+        let (_, emb) = self.entries.remove(i);
+        self.entries.push((key.to_string(), std::sync::Arc::clone(&emb)));
+        Some(emb)
+    }
+
+    /// Inserts (or replaces) `key`, dropping the oldest entries past `CAP`.
+    pub(crate) fn put(&mut self, key: String, emb: std::sync::Arc<robigus_engine::vision::VisionEmbeds>) {
+        self.entries.retain(|(k, _)| *k != key);
+        self.entries.push((key, emb));
+        while self.entries.len() > Self::CAP {
+            self.entries.remove(0);
+        }
+    }
+}
+
 /// Decodes and encodes one image at most `cap` decoder tokens (`configured`: the server's own limit, to tell a reduction
 /// forced by video memory). Buffers refused after all (the free figure moved between the sizing and the allocation) are
-/// retried with half the tokens, down to `MIN_IMAGE_TOKENS`.
+/// retried with half the tokens, down to `MIN_IMAGE_TOKENS`. Returns the embeddings and their cache key (it carries the
+/// cap the encode actually used, not `configured`).
 pub(crate) fn encode_image(
     enc: &robigus_engine::vision::VisionEncoder,
     bytes: &[u8],
     cap: usize,
     configured: usize,
     model: &str,
-) -> Result<(std::sync::Arc<robigus_engine::vision::VisionEmbeds>, usize), ImageFailure> {
+) -> Result<(std::sync::Arc<robigus_engine::vision::VisionEmbeds>, String), ImageFailure> {
     use robigus_engine::vision::fit_size;
     let (rgb, w, h) = decode_rgb(bytes).map_err(ImageFailure::Bad)?;
     let mut cap = cap;
@@ -429,7 +474,7 @@ pub(crate) fn encode_image(
                         "image scaled down to the video memory left for the image encoder"
                     );
                 }
-                return Ok((std::sync::Arc::new(emb), cap));
+                return Ok((std::sync::Arc::new(emb), image_key(model, cap, bytes)));
             }
             Err(e) if e.is_out_of_memory() && cap / 2 >= MIN_IMAGE_TOKENS => cap /= 2,
             Err(e) if e.is_out_of_memory() => {
@@ -555,6 +600,51 @@ mod tests {
         ]})];
         assert_eq!(extract_images(&msgs, false).unwrap(), vec![b"AAAA".to_vec(), b"BBBB".to_vec()]);
         assert_eq!(extract_images(&msgs, true).unwrap(), vec![b"BBBB".to_vec(), b"AAAA".to_vec()]);
+    }
+
+    #[test]
+    fn image_cache_is_lru_bounded_and_replaces_its_own_keys() {
+        let emb = |n: usize| std::sync::Arc::new(robigus_engine::vision::VisionEmbeds::new((1, n), vec![vec![0.0; n]], Vec::new()));
+        let mut c = ImageCache::new();
+        for i in 0..4 {
+            c.put(format!("k{i}"), emb(i + 1));
+        }
+        // A lookup refreshes recency: k0 survives the next insert, the untouched k1 goes.
+        assert!(c.get("k0").is_some());
+        c.put("k4".into(), emb(5));
+        assert!(c.get("k0").is_some(), "the most recently used entry survives");
+        assert!(c.get("k1").is_none(), "the least recently used entry is evicted");
+        // Re-putting an existing key replaces it instead of holding two copies.
+        c.put("k0".into(), emb(9));
+        for k in ["k5", "k6", "k7"] {
+            c.put(k.into(), emb(6));
+        }
+        let held = ["k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7"]
+            .iter()
+            .filter(|k| c.get(k).is_some())
+            .count();
+        assert_eq!(held, 4, "the cache never holds more than its capacity");
+    }
+
+    #[test]
+    fn image_key_separates_model_cap_and_content() {
+        let png = b"png".to_vec();
+        assert_ne!(
+            image_key("m1", 1024, &png),
+            image_key("m2", 1024, &png),
+            "another model's embeddings differ"
+        );
+        assert_ne!(
+            image_key("m1", 1024, &png),
+            image_key("m1", 512, &png),
+            "a downgraded encode is a smaller grid"
+        );
+        assert_eq!(
+            image_key("m1", 1024, &png),
+            image_key("m1", 1024, &png),
+            "the same picture and cap hit"
+        );
+        assert_ne!(image_key("m1", 1024, &png), image_key("m1", 1024, b"other"));
     }
 
     #[test]

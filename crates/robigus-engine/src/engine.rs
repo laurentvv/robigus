@@ -1719,6 +1719,17 @@ impl NativeEngine {
         let (mut lk_miss, mut lk_cool) = (0u32, 0u32);
         let mut lk_k = LOOKUP_MAX_DRAFTS.min(lookup_cap).max(1);
         let (mut lk_total_drafted, mut lk_total_accepted) = (0usize, 0usize);
+        // A speculative step pulls every routed expert its rows select: when the expert cache cannot hold them,
+        // the verify spends its time in cache fills over PCIe instead of matmuls (with a small expert VRAM
+        // budget, one measured draft stays ahead of several, see CONFIGURATION.md). ROBIGUS_MTP_CACHE_BACKOFF=N
+        // arms a check after each speculative step: >= N cache misses added at a miss rate above half turns
+        // multi-draft and prompt lookup off until the next prompt. 0, the default, never checks (the accept-rate
+        // EMA below already arbitrates by usefulness alone); each check reads the counters back from the GPU.
+        let cache_backoff_min = std::env::var("ROBIGUS_MTP_CACHE_BACKOFF")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0);
+        let mut cache_backoff = false;
 
         'gen: while gen_tokens.len() < req.max_tokens && tokens.len() < self.max_ctx {
             // Raw model logits for the log-probabilities, taken before grammar masks and sampling.
@@ -1838,6 +1849,7 @@ impl NativeEngine {
                 logits_buf.copy_from_slice(self.exec.logits());
                 eval_len = shifted.len();
                 tokens = shifted;
+                cache_backoff = false;
                 continue 'gen;
             }
 
@@ -1849,7 +1861,9 @@ impl NativeEngine {
             // with a periodic probe to notice when acceptance recovers.
             mtp_step += 1;
             let ema_thresh = if self.native_mtp { 0.65 } else { 0.5 };
-            let want = if chain_ema >= ema_thresh || mtp_step % 16 == 0 {
+            let want = if cache_backoff {
+                1
+            } else if chain_ema >= ema_thresh || mtp_step % 16 == 0 {
                 n_drafts
             } else {
                 1
@@ -1861,7 +1875,7 @@ impl NativeEngine {
             // falls through (chain or verify unavailable): the 2-token path reuses it instead of
             // drafting the same pair again at the next slot.
             let mut pre_draft: Option<u32> = None;
-            let lookup_now = use_lookup && !use_mtp && {
+            let lookup_now = use_lookup && !use_mtp && !cache_backoff && {
                 if lk_cool > 0 {
                     lk_cool -= 1;
                     false
@@ -1921,6 +1935,12 @@ impl NativeEngine {
                     let mut vtoks = Vec::with_capacity(nd + 1);
                     vtoks.push(next_tok);
                     vtoks.extend_from_slice(&drafts);
+                    // Window start of this speculative step's expert-cache traffic (only read when armed).
+                    let vc0 = if cache_backoff_min > 0 {
+                        self.exec.expert_cache_totals().map(|t| (t.hits, t.misses))
+                    } else {
+                        None
+                    };
                     let t2 = Instant::now();
                     // Greedy: device argmax per position. Sampled: full logits per position; each
                     // position's token is sampled from the target model's own logits (one draw per
@@ -2082,6 +2102,16 @@ impl NativeEngine {
                             } else {
                                 // Sampled, all drafts accepted: sample the last row next iteration.
                                 logits_buf.copy_from_slice(&ls[nd]);
+                            }
+                            // Window end: arm the backoff once (it lasts until the next prompt, or a context shift).
+                            if !cache_backoff
+                                && cache_backoff_min > 0
+                                && cache_thrash(vc0, self.exec.expert_cache_totals().map(|t| (t.hits, t.misses)), cache_backoff_min)
+                            {
+                                cache_backoff = true;
+                                eprintln!(
+                                    "[speed] expert-cache thrash on a speculative step; multi-draft and lookup off until the next prompt"
+                                );
                             }
                             hidden_buf = hs[acc].clone();
                             continue;
@@ -4924,6 +4954,17 @@ fn vram_kv_budget(free: Option<u64>, weight_bytes: u64) -> Option<u64> {
     Some(free?.saturating_sub(weight_bytes).saturating_sub(margin))
 }
 
+/// True when a speculative step's expert-cache window says the cache cannot feed it: it added at least
+/// `min_misses` misses and at least half of the step's lookups missed (so the verify spent its time in cache
+/// fills rather than matmuls). `None` on either side (the check is off, or the executor has no caches): false.
+fn cache_thrash(before: Option<(u64, u64)>, after: Option<(u64, u64)>, min_misses: u64) -> bool {
+    let (Some((h0, m0)), Some((h1, m1))) = (before, after) else {
+        return false;
+    };
+    let (dh, dm) = (h1.saturating_sub(h0), m1.saturating_sub(m0));
+    dm >= min_misses && dm > 0 && dm * 2 >= dh + dm
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -4939,6 +4980,26 @@ mod tests {
         assert_eq!(evaluated_history(&tokens, 3, 4), None);
         assert_eq!(evaluated_history(&tokens, 0, 0), None);
         assert_eq!(evaluated_history(&tokens, 5, 0), None);
+    }
+
+    #[test]
+    fn cache_thrash_needs_the_min_misses_and_a_majority_of_the_window() {
+        use super::cache_thrash;
+        // No measurement on either side (the check is off, or the executor reports no caches): never fires.
+        assert!(!cache_thrash(None, Some((100, 10)), 8));
+        assert!(!cache_thrash(Some((100, 10)), None, 8));
+        // (hits, misses) before -> after: a 2-draft verify that pulled mostly uncached experts.
+        assert!(
+            cache_thrash(Some((100, 10)), Some((102, 32)), 8),
+            "+2 hits, +22 misses of 24 lookups"
+        );
+        // Below the configured minimum misses.
+        assert!(!cache_thrash(Some((100, 10)), Some((102, 32)), 32));
+        // A healthy window: nearly all hits, or misses that are a minority of the lookups.
+        assert!(!cache_thrash(Some((100, 10)), Some((190, 10)), 8), "all hits");
+        assert!(!cache_thrash(Some((100, 10)), Some((170, 22)), 8), "+12 misses of +82 lookups");
+        // No movement.
+        assert!(!cache_thrash(Some((100, 10)), Some((100, 10)), 0));
     }
 
     #[test]
