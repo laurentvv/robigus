@@ -1,7 +1,7 @@
 use axum::extract::ConnectInfo;
 use axum::Router;
 use clap::Parser;
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as ConnBuilder;
 use robigus_engine::BackendKind;
 use robigus_server::{build_router, AppState, ServerConfig};
@@ -200,7 +200,12 @@ fn init_logging(log_file: Option<PathBuf>, log_json: bool, log_max_bytes: u64) -
 /// `ConnectInfo<SocketAddr>` injection for per-IP rate limiting, and graceful shutdown.
 async fn serve_router(listener: TcpListener, router: Router, mut stop: tokio::sync::watch::Receiver<bool>) {
     let mut builder = ConnBuilder::new(TokioExecutor::new());
-    builder.http1().header_read_timeout(HTTP1_HEADER_READ_TIMEOUT);
+    // The timer must ride the http1() builder itself: without it, `header_read_timeout` panics on every
+    // connection ("header_read_timeout set, but no timer set") and clients see the connection reset.
+    builder
+        .http1()
+        .timer(TokioTimer::new())
+        .header_read_timeout(HTTP1_HEADER_READ_TIMEOUT);
 
     loop {
         let accepted = tokio::select! {

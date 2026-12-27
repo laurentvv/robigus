@@ -181,11 +181,46 @@ pub(crate) fn term_size() -> (usize, usize) {
     }
 }
 
-/// Without a size query here, `COLUMNS` / `LINES` when the shell exports them, else a common size.
-#[cfg(not(unix))]
-pub(crate) fn term_size() -> (usize, usize) {
+/// `COLUMNS` / `LINES` when the shell exports them, else a common size; the fallback of both size queries.
+fn env_size() -> (usize, usize) {
     let env = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).filter(|&n| n > 0).unwrap_or(d);
     (env("COLUMNS", 100), env("LINES", 40))
+}
+
+/// Windows console: the visible window of the output buffer, which `COLUMNS` / `LINES` do not report (they are
+/// often unset in this terminal, and stale when the window was resized).
+#[cfg(windows)]
+pub(crate) fn term_size() -> (usize, usize) {
+    #[repr(C)]
+    struct ConsoleInfo {
+        size: [u16; 2],
+        cursor: [u16; 2],
+        attr: u16,
+        window: [i16; 4],
+        max: [u16; 2],
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetStdHandle(n_std_handle: u32) -> isize;
+        fn GetConsoleScreenBufferInfo(console_output: isize, info: *mut ConsoleInfo) -> i32;
+    }
+    // SAFETY: plain FFI with an out-struct; a failed call leaves it zeroed and we fall back to the environment.
+    unsafe {
+        let mut info: ConsoleInfo = std::mem::zeroed();
+        let ok = GetConsoleScreenBufferInfo(GetStdHandle(u32::MAX - 10), &mut info) != 0; // STD_OUTPUT_HANDLE
+        let (cols, lines) = (info.window[2] - info.window[0] + 1, info.window[3] - info.window[1] + 1);
+        if ok && cols > 0 && lines > 0 {
+            (cols as usize, lines as usize)
+        } else {
+            env_size()
+        }
+    }
+}
+
+/// Without a size query here, the environment fallback (`COLUMNS` / `LINES`, else a common size).
+#[cfg(not(windows))]
+pub(crate) fn term_size() -> (usize, usize) {
+    env_size()
 }
 
 fn bar(frac: f64, width: usize, color: &str, p: &Pal) -> String {
@@ -217,6 +252,64 @@ fn sparkline(vals: &VecDeque<f64>, width: usize) -> String {
         s.push(TICKS[((v.clamp(0.0, 1.0) * 7.0).round()) as usize]);
     }
     s
+}
+
+/// A history as a braille oscilloscope over `rows` text lines: each character is a 2 x 4 dot cell (U+2800 + bit
+/// mask), so the curve gets four times the vertical resolution of a block sparkline and two samples per character
+/// of time resolution. The newest sample is the right edge, values run 0 (bottom) to 1 (top); steep steps between
+/// adjacent samples fill vertically, so a spike reads as a line and not as two dots. Columns the history has not
+/// reached yet (the left side, while it fills) get a dotted baseline.
+fn wave(vals: &VecDeque<f64>, width: usize, rows: usize) -> Vec<String> {
+    // Dot bits down the left column (dots 1, 2, 3, 7) and the right one (dots 4, 5, 6, 8).
+    const LEFT: [u8; 4] = [0x01, 0x02, 0x04, 0x40];
+    const RIGHT: [u8; 4] = [0x08, 0x10, 0x20, 0x80];
+    const BLANK: char = '\u{2800}';
+    const BASE: char = '\u{28C0}';
+    let width = width.max(1);
+    let rows = rows.max(1);
+    let sub_w = width * 2;
+    let sub_h = rows * 4;
+    let mut bits = vec![vec![0u8; width]; rows];
+    let n = vals.len().min(sub_w);
+    let first_x = sub_w - n;
+    // 0 at the bottom sub-row, 1 at the top; non-finite values read as 0.
+    let y = |v: f64| -> usize {
+        let v = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+        ((1.0 - v) * (sub_h - 1) as f64).round() as usize
+    };
+    let set = |bits: &mut [Vec<u8>], x: usize, yy: usize| {
+        let col = (x / 2).min(width - 1);
+        let row = (yy / 4).min(rows - 1);
+        bits[row][col] |= if x % 2 == 0 { LEFT[yy % 4] } else { RIGHT[yy % 4] };
+    };
+    let skip = vals.len().saturating_sub(n);
+    let mut prev: Option<(usize, usize)> = None;
+    for (i, &v) in vals.iter().skip(skip).enumerate() {
+        let x = first_x + i;
+        let yy = y(v);
+        if let Some((_, py)) = prev {
+            // Fill the vertical gap to the previous sample (columns are adjacent).
+            let (lo, hi) = (py.min(yy), py.max(yy));
+            for step in lo..=hi {
+                set(&mut bits, x, step);
+            }
+        }
+        set(&mut bits, x, yy);
+        prev = Some((x, yy));
+    }
+    (0..rows)
+        .map(|r| {
+            (0..width)
+                .map(|c| {
+                    if c * 2 < first_x {
+                        BASE
+                    } else {
+                        char::from_u32(0x2800 + bits[r][c] as u32).unwrap_or(BLANK)
+                    }
+                })
+                .collect()
+        })
+        .collect()
 }
 
 /// 1234567 -> "1,234,567".
@@ -338,21 +431,25 @@ fn render(out: &mut String, addr: &str, v: &Value, h: &History, now: Instant, w:
             );
         }
         let busy = f("gpu_busy_percent") / 100.0;
-        let spark_w = w.saturating_sub(bw + 31).clamp(8, 48);
         let _ = writeln!(
             out,
-            "  Load  {}  {}{:>3.0}%{}  {}{}{} {}← last {} s{}",
+            "  Load  {}  {}{:>3.0}%{}  {}← last {} s{}",
             bar(busy, bw, p.load(busy), p),
             p.bold,
             busy * 100.0,
             p.reset,
-            p.cyan,
-            sparkline(&h.busy, spark_w),
-            p.reset,
             p.dim,
-            (h.busy.len().min(spark_w) as f64 * POLL.as_secs_f64()).round(),
+            (h.busy.len() as f64 * POLL.as_secs_f64()).round(),
             p.reset
         );
+        // The load history as a two-line braille waveform; the models table below gives the lines back when the
+        // terminal is short (and a history of fewer than two samples has no curve to draw).
+        if rows >= 20 && h.busy.len() >= 2 {
+            let wave_w = w.saturating_sub(10).clamp(16, 96);
+            for line in wave(&h.busy, wave_w, 2) {
+                let _ = writeln!(out, "        {}{line}{}", p.cyan, p.reset);
+            }
+        }
         let temp = f("temp_celsius");
         let tc = if temp >= 85.0 {
             p.red
@@ -769,5 +866,35 @@ mod tests {
         assert_eq!(visible_len(&bar(0.5, 10, "", &p)), 10);
         assert_eq!(visible_len(&bar(1.5, 10, "", &p)), 10);
         assert_eq!(sparkline(&VecDeque::from(vec![0.0, 1.0, 0.5]), 2), "█▅");
+    }
+
+    #[test]
+    fn wave_shapes() {
+        let base = '\u{28C0}';
+        let blank = '\u{2800}';
+        // Full values light the top sub-row of every sampled cell (dots 1+4), two samples per character.
+        let full = wave(&VecDeque::from(vec![1.0; 8]), 4, 2);
+        assert_eq!(full, vec!["⠉⠉⠉⠉".to_string(), blank.to_string().repeat(4)]);
+        // Zero values light the bottom sub-row (the baseline look, everywhere).
+        let zero = wave(&VecDeque::from(vec![0.0; 8]), 4, 2);
+        assert_eq!(zero[1], "⣀⣀⣀⣀");
+        assert_eq!(zero[0], blank.to_string().repeat(4));
+        // History enters from the right: unsampled columns on the left are the dotted baseline, in every line.
+        let few = wave(&VecDeque::from(vec![1.0, 1.0]), 4, 2);
+        for line in &few {
+            assert!(line.chars().take(3).all(|c| c == base));
+            assert_eq!(line.chars().count(), 4);
+        }
+        assert_eq!(few[0].chars().nth(3), Some('⠉'));
+        // A jump between adjacent samples fills vertically, not two disconnected dots: 0 -> 1 in one step lights
+        // the whole second column (right sub-column everywhere, plus the left bottom dot of sample 0).
+        let jump = wave(&VecDeque::from(vec![0.0, 1.0]), 1, 2);
+        assert_eq!(jump, vec!["⢸".to_string(), "⣸".to_string()]);
+        // Values are clamped, NaN reads as zero, and an empty history is all baseline without panicking.
+        assert_eq!(wave(&VecDeque::from(vec![f64::NAN, 2.0, -3.0]), 2, 1).len(), 1);
+        assert_eq!(
+            wave(&VecDeque::new(), 4, 2),
+            vec![base.to_string().repeat(4), base.to_string().repeat(4)]
+        );
     }
 }

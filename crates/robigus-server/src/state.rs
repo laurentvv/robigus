@@ -43,7 +43,7 @@ pub struct AppState {
     /// Gemma 4 audio encoder of the model last asked for audio (Vulkan conformer on E2B / E4B, else CPU).
     pub(crate) audio: Mutex<Option<(String, Arc<robigus_engine::audio_gemma::AudioEncoder>)>>,
     /// Recent encoder outputs by image content, so a multi-turn chat does not re-encode the same picture.
-    pub(crate) vision_cache: std::sync::Mutex<Vec<(String, Arc<robigus_engine::vision::VisionEmbeds>)>>,
+    pub(crate) vision_cache: std::sync::Mutex<crate::vision::ImageCache>,
     /// Loaded native model: (id, template family, multi-slot, template opens `<think>` only on
     /// an explicit `enable_thinking: true`).
     pub(crate) active_meta: std::sync::RwLock<Option<(String, robigus_tok::TemplateFamily, bool, bool)>>,
@@ -113,16 +113,6 @@ fn catalog_of(dirs: &[std::path::PathBuf], presets: &Presets) -> Vec<CatalogEntr
     }
     out.extend(scan(dirs));
     out
-}
-
-/// Cache key of one image for one model and size limit.
-fn image_key(model: &str, max_tokens: usize, bytes: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    let mut h = Sha256::new();
-    h.update(model.as_bytes());
-    h.update(max_tokens.to_le_bytes());
-    h.update(bytes);
-    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// The per-model draft-model choice from the preset keys `draft-model` / `draft-tokens`.
@@ -428,19 +418,20 @@ impl AppState {
         let max_tokens = enc
             .as_ref()
             .map_or(self.cfg.vision_max_tokens, |e| e.image_tokens().min(self.cfg.vision_max_tokens));
-        let keys: Vec<String> = sources.iter().map(|m| image_key(&entry.id, max_tokens, m.bytes())).collect();
+        let keys: Vec<String> = sources
+            .iter()
+            .map(|m| crate::vision::image_key(&entry.id, max_tokens, m.bytes()))
+            .collect();
         let mut found: Vec<Option<Arc<robigus_engine::vision::VisionEmbeds>>> = {
-            let c = self.vision_cache.lock().unwrap_or_else(|e| e.into_inner());
-            keys.iter()
-                .map(|k| c.iter().find(|(ck, _)| ck == k).map(|(_, v)| Arc::clone(v)))
-                .collect()
+            let mut c = self.vision_cache.lock().unwrap_or_else(|e| e.into_inner());
+            keys.iter().map(|k| c.get(k)).collect()
         };
         let todo: Vec<(usize, Media)> = sources.into_iter().enumerate().filter(|(i, _)| found[*i].is_none()).collect();
         if !todo.is_empty() {
             let lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let lost_in = Arc::clone(&lost);
             let (model, configured) = (entry.id.clone(), self.cfg.vision_max_tokens);
-            let encoded: Result<Vec<(usize, Arc<robigus_engine::vision::VisionEmbeds>)>, (StatusCode, String)> =
+            let encoded: Result<Vec<(usize, Arc<robigus_engine::vision::VisionEmbeds>, Option<String>)>, (StatusCode, String)> =
                 tokio::task::spawn_blocking(move || {
                     todo.iter()
                         .map(|(i, media)| {
@@ -451,7 +442,7 @@ impl AppState {
                                     let a = audio_enc.as_ref().expect("audio encoder");
                                     return a
                                         .encode(&pcm)
-                                        .map(|e| (*i, Arc::new(e)))
+                                        .map(|e| (*i, Arc::new(e), None))
                                         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
                                 }
                             };
@@ -459,7 +450,7 @@ impl AppState {
                                 .as_ref()
                                 .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no image encoder for this model".to_string()))?;
                             crate::vision::encode_image(enc, bytes, max_tokens, configured, &model)
-                                .map(|(emb, _)| (*i, emb))
+                                .map(|(emb, key)| (*i, emb, Some(key)))
                                 .map_err(|f| f.response(&model, &lost_in))
                         })
                         .collect::<Result<Vec<_>, (StatusCode, String)>>()
@@ -475,14 +466,11 @@ impl AppState {
             }
             let encoded = encoded?;
             let mut c = self.vision_cache.lock().unwrap_or_else(|e| e.into_inner());
-            for (i, emb) in encoded {
+            for (i, emb, key) in encoded {
                 found[i] = Some(Arc::clone(&emb));
-                c.retain(|(k, _)| *k != keys[i]);
-                c.push((keys[i].clone(), emb));
-            }
-            // A few recent pictures are enough for a conversation; embeddings of big images are tens of MB.
-            while c.len() > 4 {
-                c.remove(0);
+                if let Some(key) = key {
+                    c.put(key, emb);
+                }
             }
         }
         Ok(found.into_iter().flatten().collect())
@@ -558,7 +546,7 @@ impl AppState {
             vision: Mutex::new(None),
             audio: Mutex::new(None),
             downloads: Default::default(),
-            vision_cache: std::sync::Mutex::new(Vec::new()),
+            vision_cache: std::sync::Mutex::new(crate::vision::ImageCache::new()),
             active_meta: std::sync::RwLock::new(None),
             templates: std::sync::RwLock::new(HashMap::new()),
             active_max_ctx: AtomicU64::new(0),

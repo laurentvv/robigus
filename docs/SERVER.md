@@ -64,6 +64,14 @@ port; Robigus does not implement Ollama's `/api/*` endpoints).
   context large enough for them (`--max-ctx 32768` or more if VRAM allows). If a prompt does
   not fit, `/v1/messages` returns the standard `prompt is too long` error, which makes Claude Code
   compact the conversation.
+- **`robigus launch claude|opencode|pi`**: `robigus connect` and then the tool itself, in one
+  command. It refuses to touch anything when the tool's binary is missing, starts a private
+  `robigusd` when none answers at `--addr` (it stops again when the tool exits), writes the same
+  config as `robigus connect`, and forwards everything after `--` to the tool:
+  ```bash
+  robigus launch claude --model Qwen3.5-4B-Q4_K_M
+  robigus launch opencode -- --continue
+  ```
 
 ## Request features
 
